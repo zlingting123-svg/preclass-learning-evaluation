@@ -13,10 +13,10 @@
 补丁路径以服务器发布目录为根。需要对应的 11 月 19 日发布文件，仓库根目录的 TypeScript 工程仍有版本差异。请在独立副本中检查 `manifest.json` 的 `before` 和 `copySources`，其中 `before` 为空表示新增路径。将下列命令中的目录替换为补丁所在的绝对路径。
 
 ```sh
-git apply --check /path/to/20261215-classroom/*.patch
-git apply /path/to/20261215-classroom/*.patch
+git -c core.autocrlf=false apply --check /path/to/20261215-classroom/*.patch
+git -c core.autocrlf=false apply /path/to/20261215-classroom/*.patch
 ```
 
-逐一对照清单中 `after` 的 SHA-256。三个补丁分别覆盖后端 24 个文件、问答服务 2 个文件和前端 28 个文件。应用补丁后请保留原有静态依赖。
+使用 LF 换行保存基线及回放文件，防止 Windows 自动转换换行符造成摘要差异。逐一对照清单中 `after` 的 SHA-256。三个补丁分别覆盖后端 24 个文件、问答服务 2 个文件和前端 28 个文件。应用补丁后请保留原有静态依赖。
 
 本次在本地基线文件副本上完成补丁回放，54 项摘要一致，47 个 JS 文件通过 Node.js 模块语法检查。使用模拟数据和内存存储检查了分组批次、余数组别、自定义数量、原主题保留，以及举手时限、角色、签到范围、重复提交、多人抽取和重复读取结果的一致性。验证范围限于上述模块，未进行真实课堂端到端验收。
