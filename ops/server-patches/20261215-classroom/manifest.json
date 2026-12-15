@@ -1,0 +1,282 @@
+{
+  "baseline": "20261119-class-admin-actions",
+  "release": "20261120-message-inbox",
+  "files": [
+    {
+      "path": "ai-module/dist/src/deepseek.js",
+      "before": "384d1e999184413462734f2e738cbef34a1106187afb2d83b7195a4e4d8c7470",
+      "after": "29fd162d20bb62a39479c506a76ce83afb79294095d4c1ffa75d97354c568d77"
+    },
+    {
+      "path": "ai-module/dist/src/gateway.js",
+      "before": "d894830daad277295e530bcec52066889b7a6b7d39828f5dbacbb55b0782a5d0",
+      "after": "e43e1bb98f0181779ebe90c8192cbc43c4c9d954a7a3d795c9cd450a4b836ccc"
+    },
+    {
+      "path": "backend/dist/backend/src/admin.js",
+      "before": "9a163acb251d475107ec051526df024e143e978cd3b1de5e4a08a7c66908632f",
+      "after": "f98b05d7713c4f301226ee2aac5e5e2db771cb804409d9bb7b5554ffc2ff1365"
+    },
+    {
+      "path": "backend/dist/backend/src/ai-usage.js",
+      "before": "6af4f238f452a557182ac4913dad817d4cdb46167e2d1aef22810ad8da672c18",
+      "after": "0073cf012a88c99ee5181791e63f52586b601e135fa045c9d1559b37adab7a79"
+    },
+    {
+      "path": "backend/dist/backend/src/ai.js",
+      "before": "d738ecbf6263a86949fcf311f8aafd25684cf4bdae9dbb2360b2dafa6cada6e9",
+      "after": "6c6ac9d0b65d6a0c48428f15b27f0e87f23feb2ee589f1382fdabecd5dde1bf9"
+    },
+    {
+      "path": "backend/dist/backend/src/app.js",
+      "before": "d6b505b9e45a6ba2e77042d98ad432b110e4530296be28f9d699bb49169fc650",
+      "after": "795daa10a509e1304887b98d90691409ab49576e3e7d9ee8a24493c2307012fe"
+    },
+    {
+      "path": "backend/dist/backend/src/attendance-qr.js",
+      "before": "86bdfef04f563410a188f3941b11f23199ed426571644fbce8c3078d5dbbcda6",
+      "after": "95acb2767f1a42fb9a215240ab27824af5305b847def427a8b61715752ba8f9b"
+    },
+    {
+      "path": "backend/dist/backend/src/attendance.js",
+      "before": "8a4787c938a5c8a4eb6df6c42f654aa5b9e3dbe7c6c201a59653569e48ace31a",
+      "after": "d246eff30ed6b6615e9785c30ef170c1414a48451af5eb2f9497c76fe32850c1"
+    },
+    {
+      "path": "backend/dist/backend/src/auth.js",
+      "before": "3bbc96f4863b47fcc2da64a3eb3455911a3056b3ec0b9dd5be9321abcafa8e36",
+      "after": "f8f8fbb37377b2405c814f441da3e84c9f46226c7281a05df434a0428c3e1e72"
+    },
+    {
+      "path": "backend/dist/backend/src/courseware-views.js",
+      "before": "9becc7d788353dd8d097c077e8de49f17659309ee6f8f0933534a460477b3f3a",
+      "after": "75477fc53e7ae748683c689f0b3d6de5c943cb8a6059519413f51111de611d2c"
+    },
+    {
+      "path": "backend/dist/backend/src/courseware.js",
+      "before": "42c5c44a246c72f9f0e95567b0011327529bc24aae68a6de3e0f118968ffc22f",
+      "after": "5d36e1ef3a1db61a12d6c7647115309f181af869c10cd5c8ae26730ff007c122"
+    },
+    {
+      "path": "backend/dist/backend/src/group-board.js",
+      "before": "8945e33267b535290c1dab335407db011b825bea0eae9768c2cd24857602473e",
+      "after": "090fe8af1614c99f12504ee7a1dd33845f3ebfcebe84e827e32f2fc263cab4fd"
+    },
+    {
+      "path": "backend/dist/backend/src/group-draw.js",
+      "before": null,
+      "after": "6e424ec2b0288dcc26553e353181561acb8d092cc5bc3345c40db97fc4335c11"
+    },
+    {
+      "path": "backend/dist/backend/src/groups.js",
+      "before": "ebf99766862187c437dfd14cee988d0136f3572e15b1294295d04b182421a826",
+      "after": "a1aa554e887b869df70d79bcb92547ad7e26b985f2602959c40e8e1570effcc0"
+    },
+    {
+      "path": "backend/dist/backend/src/hands-v2.js",
+      "before": null,
+      "after": "1c1a53a5b2be4cd56613c2b02c9058a98d6f4844125e4ac587778d199a14cae3"
+    },
+    {
+      "path": "backend/dist/backend/src/homework.js",
+      "before": "64b1baa6e77e3eada0705012f39cd802b218b5e4579f4e48d877206fae445d7b",
+      "after": "28e62172f694b8f10db9061b3f5a8655bb657afe0c3bb18e0726060c82d2acb0"
+    },
+    {
+      "path": "backend/dist/backend/src/message-wall.js",
+      "before": null,
+      "after": "acdaf760714779c9f27114c1abe34730929aa92acc8a7a90b1b6a3beb22712f3"
+    },
+    {
+      "path": "backend/dist/backend/src/official-live.js",
+      "before": null,
+      "after": "39b282367fd96fc6d6e1f2a30e2b9ef802740c7614c5869e82631364f7af3147"
+    },
+    {
+      "path": "backend/dist/backend/src/provisioning.js",
+      "before": "b6179d851c0f5cb017956322050215fb0c06b252cbc17d51e56fc1bad72930e4",
+      "after": "cfcbe414e3427656b938f476b7e93b3b2f8169dfb80ae4e890787ea7804eba75"
+    },
+    {
+      "path": "backend/dist/backend/src/questionnaires.js",
+      "before": "29ea1f54b774296928f6a1786dd4af6d01e379c4fe9f970d5a35a024a31a907b",
+      "after": "33c2db21ef2001f027362576fe2cdd8deb6db904ed0102637133bf8d8d67dfc7"
+    },
+    {
+      "path": "backend/dist/backend/src/roster-order.js",
+      "before": "dc4f8e75d999f0cdcf2bdcc785505b5417e32e58d0e84093488afbc9ac7bef15",
+      "after": "c3cde0fc64cc6b82cf166f666d58650442529ec59cee850384f87b3aa61ac9ca"
+    },
+    {
+      "path": "backend/dist/backend/src/service.js",
+      "before": "cf70f3f8d97d8c68a33b69ca999e2d35b63dc55b52d6c25446cb7c0b6044617f",
+      "after": "20b6bb53968e85868de7098cf5d1c35d6592db2704d15d3f7f48b2516706b5c4"
+    },
+    {
+      "path": "backend/dist/backend/src/strict-knowledge.js",
+      "before": "9a25cc1cc18eaa9ed99d5bc32e6193174d45014627ba63e84a7ef7e5ec0edde0",
+      "after": "67a9c26b8fe59a4c4a69dc7f5cf24c1352cfc6a36797555e318bb2812ee9ebc4"
+    },
+    {
+      "path": "backend/dist/backend/src/teacher-student-accounts.js",
+      "before": null,
+      "after": "d018b14207fad906582d3b33a37121ce5d8653896aaec205f223eca72e23890a"
+    },
+    {
+      "path": "backend/dist/backend/src/wall-inbox.js",
+      "before": null,
+      "after": "e8c857f829513d56bed8402ce67b43b7193a475ec868213c3529c71510a71e7d"
+    },
+    {
+      "path": "backend/dist/backend/src/web-knowledge.js",
+      "before": "7972b357ff8c977bdf4e0909b57ca9d8dbb8fdb920b5fdcf593b613f072a2fe9",
+      "after": "2d24e06860ef7964c83cda6517dc08816ed6aa9a1f1fd58e8a94320677f6f0cd"
+    },
+    {
+      "path": "frontend/dist/assets/ai-usage-date-layout-20261120.js",
+      "before": null,
+      "after": "ece256bcb4409be32a1b690f5184ed2c965b3d5995b72a63992b439a5757bca9"
+    },
+    {
+      "path": "frontend/dist/assets/attendance-compact-link-20261203.js",
+      "before": null,
+      "after": "7bdc4288d9fa55875702f1351f8efb696354756c086791cd19e816c752094a21"
+    },
+    {
+      "path": "frontend/dist/assets/attendance-qr-guidance-20261203.js",
+      "before": null,
+      "after": "ec9165307ab185e815d948bd0e8f7717357c80c5b8d17eb2deff4cd076da1608"
+    },
+    {
+      "path": "frontend/dist/assets/attendance-qr-projector-20261203.css",
+      "before": null,
+      "after": "88acffb34d365853b29bfb29b5bc186c07ef0e9063d40c59654c96b7b3c4670e"
+    },
+    {
+      "path": "frontend/dist/assets/classroom-tools-contrast-20261120.css",
+      "before": null,
+      "after": "954f261d4d41d1e1eb66dca50e54f398b71c66f7ddffdf56d3f97ea2dec2f660"
+    },
+    {
+      "path": "frontend/dist/assets/courseware-title-edit-20261120.js",
+      "before": null,
+      "after": "5ed13c21ec5e01fbcb5e6c9880b39ef4f1748a64be3c744619736cfd174991d3"
+    },
+    {
+      "path": "frontend/dist/assets/entry-hands-v2.js",
+      "before": null,
+      "after": "1925870712c29e496598c32c34d623da86c8653ffbaa6aad59ec3384f22b0187"
+    },
+    {
+      "path": "frontend/dist/assets/group-activity-contiguous-20261215.js",
+      "before": null,
+      "after": "7171979502468853ae31593e21183788977e1151ee686340ae2a8d71a42ff97d"
+    },
+    {
+      "path": "frontend/dist/assets/group-board-contiguous-20261215.js",
+      "before": null,
+      "after": "fdfb7ad308f864d67d98b0cfed09642a3be2f5bd6cffe71202c081fee0fcfd04"
+    },
+    {
+      "path": "frontend/dist/assets/group-draw-history-20261120.js",
+      "before": null,
+      "after": "329370e7b93d2a9df9bdf889c20af43a894cb9183d1fec4e017775a7b381c059"
+    },
+    {
+      "path": "frontend/dist/assets/group-draw-panel-history-20261120.js",
+      "before": null,
+      "after": "fbb4c2b0818499eb1452622bc667342d08b4e1d68bb98edba7d0ab6be99ad936"
+    },
+    {
+      "path": "frontend/dist/assets/group-session-contiguous-20261215.js",
+      "before": null,
+      "after": "b09b9a110e4fccab5355c73a45de652e56a1838f99998f8d7bc7bdaa8c610606"
+    },
+    {
+      "path": "frontend/dist/assets/group-theme-plan-contiguous-20261215.js",
+      "before": null,
+      "after": "e86c4423f51f84bf08301677b228ad4bf6c2e36894d5e9716ec09cac14f38150"
+    },
+    {
+      "path": "frontend/dist/assets/hands-ui-v2.js",
+      "before": null,
+      "after": "37fed1bc5694f6c24c41e9eb5599080c79f36430d1bb74e1f7ee154f2948ab56"
+    },
+    {
+      "path": "frontend/dist/assets/hands-v2.css",
+      "before": null,
+      "after": "a0ec575fa8bb65d9c2d54c04fe8bf5ed82fada02f85ecbcf3aa7cb28a00d27f2"
+    },
+    {
+      "path": "frontend/dist/assets/homework-withdraw-edit-20261120.js",
+      "before": null,
+      "after": "433d821012ee951a16e821f2b349a2790fb02211aed98b6ec11142d92394cb44"
+    },
+    {
+      "path": "frontend/dist/assets/main-hands-v2.js",
+      "before": null,
+      "after": "7ed18f49e2b3244dbfcdd3723a352a1c41b742927fad7e07414acc3b13af82d8"
+    },
+    {
+      "path": "frontend/dist/assets/message-wall-layout-20261120.css",
+      "before": null,
+      "after": "12f922fb90bf22ff4067c855299f43f34481f25d162f891f284b0a4b580e85a4"
+    },
+    {
+      "path": "frontend/dist/assets/message-wall-layout-20261120.js",
+      "before": null,
+      "after": "3bfec419b44561fe935e61e6fcda4dde9698f596920066da72f043bbb38e0c1f"
+    },
+    {
+      "path": "frontend/dist/assets/mobile-nav-drawer-20261119.css",
+      "before": null,
+      "after": "88f4debfc378f81fac94304d807b23b0b9057648c6ac81bc0b96c3686c11d7f1"
+    },
+    {
+      "path": "frontend/dist/assets/rollcall-sequential-smooth-reel-20261120.js",
+      "before": null,
+      "after": "81623c560aca0dd101ad2ad322af3eae199bc87c8a12cc64d46f1a7055df78d5"
+    },
+    {
+      "path": "frontend/dist/assets/rollcall-smooth-reel-20261120.css",
+      "before": null,
+      "after": "c37782bb9ab785b4f2d6d2a1d0aa93baca1f97852fb983b291e75ac3c99bc3f1"
+    },
+    {
+      "path": "frontend/dist/assets/roster-source-order-20261119.js",
+      "before": null,
+      "after": "879a85bcf71db703d3d31c43ec7d2f149b560b492b1caf313d2185b310144ba2"
+    },
+    {
+      "path": "frontend/dist/assets/student-checkin-photo-framing-tip-20261203.js",
+      "before": null,
+      "after": "8d6163afba8d74c4c3c31e0792faf0e94639fa5fb79028de1e4bd4845426e7d1"
+    },
+    {
+      "path": "frontend/dist/assets/student-home-wall-20261120.js",
+      "before": null,
+      "after": "82ca737d9649c9f5ae73bc70de53f3bd60ef07f6ccf79d3bce27576f1595b70c"
+    },
+    {
+      "path": "frontend/dist/assets/teacher-learning-navigation-wall-20261120.js",
+      "before": null,
+      "after": "59bf6a669ebb54d34d4e42d48480f08d9ee72880c62c547b4c350265c735694a"
+    },
+    {
+      "path": "frontend/dist/assets/tools-hands-v2.js",
+      "before": null,
+      "after": "7ae4682c82830bdb31b8ce879ac84f3620c3ea4a45db158651c983fdbdc80e1f"
+    },
+    {
+      "path": "frontend/dist/index.html",
+      "before": "417aed61d27cd3819398656a47d35539e984a372ba36b969c407327540cb3145",
+      "after": "930a2d2be3693fa4d9aa089bc0489ebb95a78dc71cf5d9cf78c75a8a8562bfe8"
+    }
+  ],
+  "copySources": {
+    "frontend/dist/assets/attendance-record-tools.js": "b7691f77e5f96771c202739e6a96ff4ad4cf32fbc7c85461e24e59ea24e2f8c3",
+    "frontend/dist/assets/entry-class-admin-actions-20261119.js": "26088302bb28c722bfe34a9e3aeb670fe5b3f37be144f5b13333bd12095c68a4",
+    "frontend/dist/assets/main-class-admin-actions-20261119.js": "2ea4b7b80dfe5d9da9a8d2724e92020d505ce71806ef2bb801130ef47ddd6189",
+    "frontend/dist/assets/student-checkin-repeat-20261102.js": "cdb0c4973beba124baa4301edc008d90d2ee77d498decf09512d777b195a289a"
+  }
+}

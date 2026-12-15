@@ -1,0 +1,2262 @@
+diff --git a/backend/dist/backend/src/admin.js b/backend/dist/backend/src/admin.js
+index d949d9434208cd79b35e009bfdce608797ff7bff..b24074c2c2d1ae5f04872973c93eb36e6570e42c 100644
+--- a/backend/dist/backend/src/admin.js
++++ b/backend/dist/backend/src/admin.js
+@@ -1,2 +1,3 @@
++import { orderedClassMembers } from './roster-order.js';
+ import { accountDeletionRoutes } from './account-deletion.js';
+ import { randomUUID, randomBytes } from "node:crypto";
+@@ -210,4 +211,5 @@ export class AdminService {
+                 this.teacher(teacher);
+             const old = id ? this.core.classRecord(id) : undefined;
++            ensure(teacherIds.every(teacherId => this.core.sameClassEnvironment(this.teacher(teacherId), old ?? {})), 400, "CLASS_ENVIRONMENT_MISMATCH", "测试教师只能分配到测试班级");
+             ensure(!id || old, 404, "NOT_FOUND", "班级不存在");
+             this.core.checkVersion(old?.adminVersion ?? 0, b.expectedVersion);
+@@ -232,4 +234,5 @@ export class AdminService {
+             const c = {
+                 id: old?.id ?? randomUUID(),
++                ...(old?.testOnly ? {testOnly:true} : {}),
+                 name: b.name,
+                 teacherId: b.teacherId,
+@@ -283,7 +286,5 @@ export class AdminService {
+         this.require(u);
+         this.core.classRecord(classId);
+-        return this.store
+-            .all("member")
+-            .filter((m) => m.classId === classId)
++        return orderedClassMembers(this.store, classId)
+             .map((m) => {
+                 const account = this.account(m.studentId);
+@@ -294,6 +295,7 @@ export class AdminService {
+         return this.store.transaction(() => {
+             this.require(u);
+-            this.core.classRecord(classId);
++            const c = this.core.classRecord(classId);
+             const a = this.account(studentId);
++            ensure(!add || this.core.sameClassEnvironment(a.user,c), 400, "CLASS_ENVIRONMENT_MISMATCH", "测试学生只能加入测试班级");
+             ensure(a.user.role === "student" && (!add || !a.disabled), 400, "INVALID_STUDENT", "请选择有效学生账号");
+             const id = keyFor(classId, studentId);
+diff --git a/backend/dist/backend/src/ai-usage.js b/backend/dist/backend/src/ai-usage.js
+index e988717aa7a2ce0c1cf2595ef212c2847becbe02..4fd48e686c73e61fdd215188a81616767a01febf 100644
+--- a/backend/dist/backend/src/ai-usage.js
++++ b/backend/dist/backend/src/ai-usage.js
+@@ -1,2 +1,3 @@
++import { orderedClassMembers } from './roster-order.js';
+ import {z} from 'zod';
+ export function recordUsage(core,user,thread,turn){if(user.role!=='student')return;core.store.put('ai_usage',turn.id,{id:turn.id,classId:thread.classId,studentId:user.id,threadId:thread.id,startedAt:turn.createdAt,finishedAt:null,outcome:turn.outcome});}
+@@ -6,8 +7,8 @@ export function usageSummary(core,user,classId,query={}){
+  core.role(user,'teacher');core.classAccess(user,classId);
+  const {from,to}=z.object({from:z.string().datetime().optional(),to:z.string().datetime().optional()}).strict().parse(query);
+- const members=core.store.all('member').filter(m=>m.classId===classId),identities=new Map(core.store.all('student_identity').map(v=>[v.userId,v.studentNumber]));
++ const members=orderedClassMembers(core.store,classId),identities=new Map(core.store.all('student_identity').map(v=>[v.userId,v.studentNumber]));
+  const rows=new Map(members.map(m=>[m.studentId,{studentId:m.studentId,name:core.store.get('user',m.studentId)?.displayName??'已移除账号',studentNumber:identities.get(m.studentId)??'',count:0,completed:0,firstAt:null,lastAt:null,visits:[]}]));
+  for(const v of core.store.all('ai_usage')){if(v.classId!==classId||!rows.has(v.studentId)||(from&&v.startedAt<from)||(to&&v.startedAt>to))continue;const r=rows.get(v.studentId);r.count++;if(['done','refusal','insufficient_evidence'].includes(v.outcome))r.completed++;if(!r.firstAt||v.startedAt<r.firstAt)r.firstAt=v.startedAt;if(!r.lastAt||v.startedAt>r.lastAt)r.lastAt=v.startedAt;r.visits.push({id:v.id,startedAt:v.startedAt,finishedAt:v.finishedAt,outcome:v.outcome});}
+- const students=[...rows.values()].map(r=>({...r,visits:r.visits.sort((a,b)=>b.startedAt.localeCompare(a.startedAt))})).sort((a,b)=>a.studentNumber.localeCompare(b.studentNumber));
++ const students=[...rows.values()].map(r=>({...r,visits:r.visits.sort((a,b)=>b.startedAt.localeCompare(a.startedAt))}));
+  return {students,total:students.reduce((n,r)=>n+r.count,0),users:students.filter(r=>r.count).length,rosterCount:students.length};
+ }
+diff --git a/backend/dist/backend/src/ai.js b/backend/dist/backend/src/ai.js
+index 5b4b7e84949f00f2fecbf853abcfddcf0d9ef5ff..8479b64dfdde842cc5170110174525e2749b6d6e 100644
+--- a/backend/dist/backend/src/ai.js
++++ b/backend/dist/backend/src/ai.js
+@@ -1,3 +1,4 @@
+ import {retrieveStrict} from './strict-knowledge.js';
++import {officialFallback} from './official-live.js';
+ import { CredentialVault } from './credential-vault.js';
+ import { searchOfficial, sharedWebPolicy } from './web-knowledge.js';
+@@ -49,5 +50,7 @@ export function createCourseAi(core, auth, options) {
+             } },
+         knowledge: { async retrieve(input) {
+-                return retrieveStrict(core, input);
++                const retrieved = await officialFallback(core, input, retrieveStrict(core, input));
++                if (retrieved.status !== "insufficient") return retrieved;
++                return {status:"course_supplement", evidence:[], scoreType:"model_course_supplement"};
+             } },
+     }, store, policy, config.deployments.map(d => ({ ...d, provider: provider(d) })), options.fingerprintKey, balances);
+diff --git a/backend/dist/backend/src/app.js b/backend/dist/backend/src/app.js
+index 47f9cb03b7ad7a5d55bead8e3403878eeae6c3ec..7ad10b7feef14374bc8424574461d9957fda17e0 100644
+--- a/backend/dist/backend/src/app.js
++++ b/backend/dist/backend/src/app.js
+@@ -1,2 +1,6 @@
++import {handRoutes} from './hands-v2.js';
++import {groupDrawRoutes} from './group-draw.js';
++import {teacherStudentAccountRoutes} from './teacher-student-accounts.js';
++import {messageWallRoutes} from './message-wall.js';
+ import {requestDevice} from './session-device.js';
+ import {groupRoutes,groupExportRoutes} from './groups.js';
+@@ -91,7 +95,11 @@ export function createApp(service, auth, ai, deployment) {
+         if (oldToken && oldToken !== session.accessToken) auth.logout(oldToken);
+         res.clearCookie(rememberedCookie, cookieOptions(req));
+-        if (autoLogin && !session.user.mustChangePassword) {
+-            const lifetime = session.expiresAt ? Math.max(0, Date.parse(session.expiresAt) - Date.now()) : 30 * 86400000;
+-            if (lifetime > 0) res.cookie(rememberedCookie, session.accessToken, { ...cookieOptions(req), maxAge: Math.min(lifetime, 30 * 86400000) });
++        if (!session.user.mustChangePassword) {
++            if (autoLogin) {
++                const lifetime = session.expiresAt ? Math.max(0, Date.parse(session.expiresAt) - Date.now()) : 30 * 86400000;
++                if (lifetime > 0) res.cookie(rememberedCookie, session.accessToken, { ...cookieOptions(req), maxAge: Math.min(lifetime, 30 * 86400000) });
++            } else if (session.user.role === 'student') {
++                res.cookie(rememberedCookie, session.accessToken, cookieOptions(req));
++            }
+         }
+         ok(res, session);
+@@ -116,5 +124,11 @@ export function createApp(service, auth, ai, deployment) {
+     };
+     personalProfileRoutes(app, service, ok);
+-    app.get('/api/v1/auth/me', (_req, res) => ok(res, user(res)));
++    app.get('/api/v1/auth/me', (req, res) => {
++        const account = user(res);
++        // Let already signed-in student tabs share their current browser session.
++        if (account.role === 'student' && !account.mustChangePassword && !rememberedToken(req))
++            res.cookie(rememberedCookie, res.locals.token, cookieOptions(req));
++        ok(res, account);
++    });
+     app.put('/api/v1/auth/password', async (req, res) => { ensure(auth.changePassword, 503, 'PASSWORD_CHANGE_UNAVAILABLE', '当前认证提供方暂不支持改密'); await auth.changePassword(res.locals.token, req.body); ok(res, { changed: true }); });
+     provisioningRoutes(app, service, auth);
+@@ -132,8 +146,13 @@ export function createApp(service, auth, ai, deployment) {
+     questionnaireRoutes(app, service, ok);
+     groupRoutes(app, service);groupExportRoutes(app, service);
++    handRoutes(app, service);
+     attendanceRoutes(app, service);
+     homeworkRoutes(app, service);
+     backupAdminRoutes(app, service);
+     coursewareRoutes(app, service);
++    groupDrawRoutes(app, service);
++
++    teacherStudentAccountRoutes(app, service, auth);
++    messageWallRoutes(app, service);
+     adminRoutes(app, service, ok);
+     app.post('/api/v1/auth/logout', (req, res) => { auth.logout(res.locals.token); const remembered = rememberedToken(req); if (remembered && remembered !== res.locals.token) auth.logout(remembered); res.clearCookie(rememberedCookie, cookieOptions(req)); ok(res, { success: true }); });
+diff --git a/backend/dist/backend/src/attendance-qr.js b/backend/dist/backend/src/attendance-qr.js
+index 3cd9669d45cbf85e54c9cdae12de82aba95d037b..fde200d0d97cf781cfb1726004fef946f928b666 100644
+--- a/backend/dist/backend/src/attendance-qr.js
++++ b/backend/dist/backend/src/attendance-qr.js
+@@ -1,5 +1,5 @@
+ import {createHmac,createHash,randomBytes,timingSafeEqual} from 'node:crypto';
+ import {ensure} from './errors.js';
+-export const QR_INTERVAL_MS=2000,QR_VALID_MS=15000,SCAN_PROOF_MS=180000;
++export const QR_INTERVAL_MS=3000,QR_VALID_MS=30000,SCAN_PROOF_MS=180000;
+ const legacyUntil=Date.now()+30000;
+ const sign=(s,text)=>createHmac('sha256',s.secret).update(text).digest('base64url');
+@@ -16,7 +16,35 @@ export function verifyTicket(s,ticket,now){
+  return false;
+ }
++const shortCodeAlphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
++const projectedCodes=new Map();
++let nextPruneAt=0;
++
++function projectCode(session,from,ticket){
++ const digest=createHmac("sha256",session.secret).update("projection-v1."+session.id+"."+from).digest();
++ let code="";
++ for(let bit=0;bit<80;bit+=5){
++  const byte=bit>>>3, shift=bit%8;
++  code+=shortCodeAlphabet[(((digest[byte]<<8)|digest[byte+1]) >>> (11-shift)) & 31];
++ }
++ projectedCodes.set(code,{sessionId:session.id,ticket,from,validUntil:from+QR_VALID_MS});
++ return code;
++}
++export function resolveProjectedCode(code,now){
++ const entry=projectedCodes.get(code);
++ if(!entry||now<entry.from)return null;
++ if(now>=entry.validUntil){projectedCodes.delete(code);return null;}
++ return {sessionId:entry.sessionId,ticket:entry.ticket};
++}
+ export function qrState(s,now){
++ if(now>=nextPruneAt){
++  for(const [code,entry] of projectedCodes)if(entry.validUntil<=now)projectedCodes.delete(code);
++  nextPruneAt=now+1000;
++ }
+  const start=Math.floor(now/QR_INTERVAL_MS)*QR_INTERVAL_MS;
+- return {ticket:ticketAt(s,now),expiresAt:start+QR_INTERVAL_MS,serverNow:now,qrIntervalMs:QR_INTERVAL_MS,qrValidityMs:QR_VALID_MS,qrTickets:Array.from({length:16},(_,i)=>({ticket:ticketAt(s,start+i*QR_INTERVAL_MS),from:start+i*QR_INTERVAL_MS,until:start+(i+1)*QR_INTERVAL_MS}))};
++ const qrTickets=Array.from({length:16},(_,i)=>{
++  const from=start+i*QR_INTERVAL_MS, ticket=ticketAt(s,from);
++  return {ticket,projectCode:projectCode(s,from,ticket),from,until:from+QR_INTERVAL_MS};
++ });
++ return {ticket:qrTickets[0].ticket,expiresAt:qrTickets[0].until,serverNow:now,qrIntervalMs:QR_INTERVAL_MS,qrValidityMs:QR_VALID_MS,qrTickets};
+ }
+ const deviceHash=value=>createHash('sha256').update(value).digest('base64url');
+diff --git a/backend/dist/backend/src/attendance.js b/backend/dist/backend/src/attendance.js
+index 3d3c2fdcd9e38b38f21a9f552a2cf9b3aab6e934..70fc56dcf34b8204eb7167e6e0d2fb7098c249fe 100644
+--- a/backend/dist/backend/src/attendance.js
++++ b/backend/dist/backend/src/attendance.js
+@@ -2,5 +2,5 @@ import {classify,workbook,locationRevision} from './attendance-location.js';
+ import XLSX from 'xlsx';
+ import {rateLimit} from 'express-rate-limit';
+-import {ticketAt,qrState,captureProof,verifyTicket,verifyProof,verifyCode,codeState} from './attendance-qr.js';
++import {ticketAt,qrState,captureProof,verifyTicket,verifyProof,verifyCode,codeState,resolveProjectedCode} from './attendance-qr.js';
+ import {randomUUID,randomBytes,randomInt,createHmac,timingSafeEqual,createHash} from 'node:crypto';
+ import {z} from 'zod';
+@@ -26,5 +26,16 @@ export class AttendanceService {
+  ticket(session){return ticketAt(session,this.core.now())}
+  state(user,id){const session=this.get(id);this.teacher(user,session.classId);const {secret,...safe}=session;return {...safe,endAt:this.endAt(session),...(session.status==='open'?{...qrState(session,this.core.now()),...codeState(session,this.core.now())}:{ticket:null,expiresAt:null,qrTickets:[],checkinCode:null,codeTickets:[],serverNow:this.core.now()}),complete:session.signed.length===session.roster.length}}
+- capture(raw,device){const b=z.object({sessionId:identifier,ticket:z.string().regex(/^[a-zA-Z0-9_.-]+$/).max(300)}).strict().parse(raw),s=this.get(b.sessionId);ensure(s.status==='open',409,'SESSION_CLOSED','本场签到已结束');return captureProof(s,b.ticket,this.core.now(),device)}
++ capture(raw,device){
++  const input=z.union([
++   z.object({sessionId:identifier,ticket:z.string().regex(/^[a-zA-Z0-9_.-]+$/).max(300)}).strict(),
++   z.object({projectCode:z.string().regex(/^[A-Z2-7]{16}$/)}).strict()
++  ]).parse(raw);
++  const now=this.core.now();
++  const credential='projectCode' in input?resolveProjectedCode(input.projectCode,now):input;
++  ensure(credential,409,'QR_EXPIRED','二维码已过期，请重新扫码');
++  const session=this.get(credential.sessionId);
++  ensure(session.status==='open',409,'SESSION_CLOSED','本场签到已结束');
++  return captureProof(session,credential.ticket,now,device);
++ }
+  list(user,classId){this.teacher(user,classId);this.expireAll();return this.store.all('attendance_session').filter(s=>s.classId===classId&&!s.deletedAt).map(({roster,signed,secret,...s})=>({...s,total:roster.length,arrived:signed.length}))}
+  close(user,id){return this.store.transaction(()=>{const s=this.get(id);this.teacher(user,s.classId);if(s.status==='closed')return this.state(user,id);this.store.put('attendance_session',id,{...s,status:'closed',closedAt:this.core.iso(),closedReason:'teacher'});return this.state(user,id)})}
+diff --git a/backend/dist/backend/src/auth.js b/backend/dist/backend/src/auth.js
+index e0fc51ae0c075e7d1304b968b99a6cf8bcdfce04..8bec08636d696e0d65b66dd54efb0623c5be19cf 100644
+--- a/backend/dist/backend/src/auth.js
++++ b/backend/dist/backend/src/auth.js
+@@ -81,5 +81,5 @@ export class LocalAuth {
+     }
+     async changePassword(token, input) {
+-        const body = z.object({ currentPassword: z.string().min(1).max(200), newPassword: z.string().min(12).refine(v => Buffer.byteLength(v) <= 72, '新密码最多72字节') }).strict().parse(input);
++        const body = z.object({ currentPassword: z.string().min(1).max(200), newPassword: z.string().min(8, '新密码至少8位').regex(/[A-Za-z]/, '新密码必须包含字母').regex(/[0-9]/, '新密码必须包含数字').refine(v => Buffer.byteLength(v) <= 72, '新密码最多72字节') }).strict().parse(input);
+         const user = this.authenticate(token), account = this.store.all('account').find(a => a.user.id === user.id);
+         ensure(await bcrypt.compare(body.currentPassword, account.passwordHash), 400, 'PASSWORD_INCORRECT', '当前密码不正确');
+diff --git a/backend/dist/backend/src/courseware-views.js b/backend/dist/backend/src/courseware-views.js
+index 8799c0680de5cfe92b8102037d347763fed8bbea..b06ab1dc0b56a7879ecbeb00e3bc26a1654c3e32 100644
+--- a/backend/dist/backend/src/courseware-views.js
++++ b/backend/dist/backend/src/courseware-views.js
+@@ -3,5 +3,5 @@ import {ensure} from './errors.js';
+ export function registerCoursewareViews(app,core){
+  const store=core.store,ok=(r,data)=>{r.setHeader('Cache-Control','private, no-store');r.json({ok:true,data,requestId:r.locals.requestId})};
+- function access(u,id,teacher=false){const j=store.get('courseware',z.string().uuid().parse(id));ensure(j,404,'NOT_FOUND','课件不存在');core.classAccess(u,j.classId);core.role(u,teacher?'teacher':'student');ensure(teacher||j.published&&j.status==='ready',403,'FORBIDDEN','课件未发布');return j}
++ function access(u,id,teacher=false){const j=store.get('courseware',z.string().uuid().parse(id));ensure(j&&!j.deletedAt,404,'NOT_FOUND','课件不存在');core.classAccess(u,j.classId);core.role(u,teacher?'teacher':'student');ensure(teacher||j.published&&j.status==='ready',403,'FORBIDDEN','课件未发布');return j}
+  app.post('/api/v1/core/courseware/:id/view',(q,r)=>{const u=r.locals.user,j=access(u,q.params.id),b=z.object({sessionId:z.string().uuid(),active:z.boolean(),close:z.boolean().optional()}).strict().parse(q.body);
+  const data=store.transaction(()=>{const old=store.get('courseware_view',b.sessionId),now=Date.now();if(old){ensure(old.studentId===u.id&&old.coursewareId===j.id,409,'SESSION_CONFLICT','浏览会话不一致');if(old.closed)return {recorded:true};}
+diff --git a/backend/dist/backend/src/courseware.js b/backend/dist/backend/src/courseware.js
+index eea973f9e74706c367769c061a1bcd8e02737037..e334611604d582b0073a3939e1816a4f7b02bf04 100644
+--- a/backend/dist/backend/src/courseware.js
++++ b/backend/dist/backend/src/courseware.js
+@@ -3,5 +3,5 @@ import{readerInfo,searchReader}from'./courseware-reader.js';
+ import {indexCourseware} from './courseware-evidence.js';
+ import {randomUUID} from 'node:crypto';
+-import {mkdirSync,writeFileSync,appendFileSync,readFileSync,statSync,existsSync,rmSync} from 'node:fs';
++import {mkdirSync,writeFileSync,appendFileSync,readFileSync,openSync,readSync,closeSync,statSync,existsSync,rmSync} from 'node:fs';
+ import {resolve,dirname} from 'node:path';
+ import {pathToFileURL} from 'node:url';
+@@ -10,21 +10,26 @@ import {promisify} from 'node:util';
+ import {z} from 'zod';
+ import {ensure} from './errors.js';
++import {AdminService} from './admin.js';
+ const run=promisify(execFile),id=z.string().uuid();
+-const MAX_SIZE=30*1024*1024,MAX_PAGES=500;
++const MAX_SIZE=500*1024*1024,MAX_PAGES=500;
+ export function coursewareRoutes(app,core,root=resolve(dirname(process.env.DB_PATH||'work/local.sqlite'),'courseware')){
+  registerCoursewareViews(app,core);
+- const store=core.store,ok=(r,data)=>r.json({ok:true,data,requestId:r.locals.requestId});let queue=Promise.resolve();const pageJobs=new Map();
++ const store=core.store,audit=new AdminService(core),ok=(r,data)=>r.json({ok:true,data,requestId:r.locals.requestId});let queue=Promise.resolve();const pageJobs=new Map();
+  const folder=j=>resolve(root,j.id),original=j=>resolve(folder(j),'original.'+j.ext),pdf=j=>j.ext==='pdf'?original(j):resolve(folder(j),'original.pdf');
+  const save=j=>store.put('courseware',j.id,j);
+- const get=value=>{const j=store.get('courseware',id.parse(value));ensure(j,404,'NOT_FOUND','课件不存在');return j};
++ const get=value=>{const j=store.get('courseware',id.parse(value));ensure(j&&!j.deletedAt,404,'NOT_FOUND','课件不存在');return j};
+  function access(u,j,write=false){core.classAccess(u,j.classId);if(write)core.role(u,'teacher');else ensure(u.role==='teacher'||(u.role==='student'&&j.published&&j.status==='ready'),403,'FORBIDDEN','课件尚未发布或无查看权限');return j}
+  const safe=j=>{const {error,...v}=j;return {...v,...error?{error}:{}}};
+  async function convert(job){try{
+   save({...get(job.id),status:'converting',error:null});
+-  const head=readFileSync(original(job)).subarray(0,8);
++  const fd=openSync(original(job),'r');
++  const signature=Buffer.alloc(8);
++  let size;
++  try{size=readSync(fd,signature,0,signature.length,0)}finally{closeSync(fd)}
++  const head=signature.subarray(0,size);
+   ensure(job.ext==='pdf'?head.subarray(0,5).toString()==='%PDF-':job.ext==='pptx'?head[0]===80&&head[1]===75:head.equals(Buffer.from([208,207,17,224,161,177,26,225])),400,'FILE_FORMAT','文件内容与扩展名不一致');
+   if(job.ext!=='pdf'){
+    const profile=resolve(folder(job),'office-profile');
+-   try{await run('/usr/bin/libreoffice',['-env:UserInstallation='+pathToFileURL(profile).href,'--headless','--convert-to','pdf','--outdir',folder(job),original(job)],{timeout:120000,maxBuffer:1024*1024});}finally{rmSync(profile,{recursive:true,force:true})}
++   try{await run('/usr/bin/libreoffice',['-env:UserInstallation='+pathToFileURL(profile).href,'--headless','--convert-to','pdf','--outdir',folder(job),original(job)],{timeout:300000,maxBuffer:1024*1024});}finally{rmSync(profile,{recursive:true,force:true})}
+   }
+   ensure(existsSync(pdf(job)),400,'CONVERSION_FAILED','课件转换失败，请另存为PDF后重试');
+@@ -34,9 +39,32 @@ export function coursewareRoutes(app,core,root=resolve(dirname(process.env.DB_PA
+   await indexCourseware(core,{...job,pages},root);
+  }catch(e){save({...get(job.id),status:'failed',published:false,error:e?.code==='PAGE_LIMIT'?e.message:'转换失败：请检查文件是否损坏、加密或页数超过500页，可另存为PDF重试。'})}}
+- app.get('/api/v1/core/classes/:classId/courseware',(q,r)=>{const u=r.locals.user;core.classAccess(u,q.params.classId);ensure(['teacher','student'].includes(u.role),403,'FORBIDDEN','无查看权限');ok(r,store.all('courseware').filter(j=>j.classId===q.params.classId&&(u.role==='teacher'||j.published&&j.status==='ready')).map(safe).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)))});
+- app.post('/api/v1/core/courseware',(q,r)=>{const u=r.locals.user;core.role(u,'teacher');const b=z.object({classId:z.string().min(1).max(128),title:z.string().trim().min(1).max(150),name:z.string().min(1).max(200),size:z.number().int().min(1).max(MAX_SIZE)}).strict().parse(q.body);core.classAccess(u,b.classId);const ext=b.name.split('.').pop().toLowerCase();ensure(['pdf','ppt','pptx'].includes(ext),400,'FILE_TYPE','支持PDF、PPT、PPTX，单文件不超过30MB');ensure(store.all('courseware').filter(j=>j.createdBy===u.id&&['uploading','queued','converting'].includes(j.status)).length<5,429,'UPLOAD_LIMIT','请等待现有上传或转换完成');const j={...b,id:randomUUID(),ext,createdBy:u.id,createdAt:core.iso(),status:'uploading',received:0,published:false,pages:0};mkdirSync(folder(j),{recursive:true,mode:0o700});writeFileSync(original(j),'',{flag:'wx',mode:0o600});save(j);ok(r,safe(j))});
++ app.get('/api/v1/core/classes/:classId/courseware',(q,r)=>{const u=r.locals.user;core.classAccess(u,q.params.classId);ensure(['teacher','student'].includes(u.role),403,'FORBIDDEN','无查看权限');ok(r,store.all('courseware').filter(j=>j.classId===q.params.classId&&!j.deletedAt&&(u.role==='teacher'||j.published&&j.status==='ready')).map(safe).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)))});
++ app.post('/api/v1/core/courseware',(q,r)=>{const u=r.locals.user;core.role(u,'teacher');const b=z.object({classId:z.string().min(1).max(128),title:z.string().trim().min(1).max(150),name:z.string().min(1).max(200),size:z.number().int().min(1).max(MAX_SIZE)}).strict().parse(q.body);core.classAccess(u,b.classId);const ext=b.name.split('.').pop().toLowerCase();ensure(['pdf','ppt','pptx'].includes(ext),400,'FILE_TYPE','支持PDF、PPT、PPTX，单文件不超过500MB');ensure(store.all('courseware').filter(j=>j.createdBy===u.id&&['uploading','queued','converting'].includes(j.status)).length<5,429,'UPLOAD_LIMIT','请等待现有上传或转换完成');const j={...b,id:randomUUID(),ext,createdBy:u.id,createdAt:core.iso(),status:'uploading',received:0,published:false,pages:0};mkdirSync(folder(j),{recursive:true,mode:0o700});writeFileSync(original(j),'',{flag:'wx',mode:0o600});save(j);ok(r,safe(j))});
+  app.put('/api/v1/core/courseware/:id/chunk',(q,r)=>{const j=access(r.locals.user,get(q.params.id),true);const b=z.object({offset:z.number().int().nonnegative(),base64:z.string().min(4).max(710000).regex(/^[A-Za-z0-9+/]+={0,2}$/)}).strict().parse(q.body),bytes=Buffer.from(b.base64,'base64');ensure(j.status==='uploading'&&b.offset===j.received,409,'UPLOAD_OFFSET','上传位置不一致，请重新上传');ensure(bytes.length>0&&bytes.length<=512*1024&&j.received+bytes.length<=j.size,400,'UPLOAD_SIZE','上传分块大小无效');ensure(statSync(original(j)).size===j.received,409,'UPLOAD_OFFSET','文件状态不一致');appendFileSync(original(j),bytes);save({...j,received:j.received+bytes.length});ok(r,{received:j.received+bytes.length})});
+  app.post('/api/v1/core/courseware/:id/complete',(q,r)=>{const j=access(r.locals.user,get(q.params.id),true);ensure(['uploading','failed'].includes(j.status)&&j.received===j.size&&statSync(original(j)).size===j.size,409,'UPLOAD_INCOMPLETE','文件尚未上传完整');save({...j,status:'queued'});queue=queue.then(()=>convert(j));ok(r,{status:'queued'})});
+  app.post('/api/v1/core/courseware/:id/publish',(q,r)=>{const j=access(r.locals.user,get(q.params.id),true),b=z.object({published:z.boolean()}).strict().parse(q.body);ensure(j.status==='ready',409,'NOT_READY','请等待课件转换完成');save({...j,published:b.published,updatedAt:core.iso()});ok(r,safe(get(j.id)))});
++ app.patch('/api/v1/core/courseware/:id',(q,r)=>{
++  const u=r.locals.user,j=access(u,get(q.params.id),true);
++  const {title}=z.object({title:z.string().trim().min(1).max(150)}).strict().parse(q.body);
++  ensure(!j.published,409,'WITHDRAW_REQUIRED','请先撤回已发布的课件');
++  ensure(j.status==='ready',409,'NOT_READY','请等待课件转换完成');
++  if(j.title===title)return ok(r,safe(j));
++  const updated={...j,title,updatedAt:core.iso()};
++  ok(r,store.transaction(()=>{
++   save(updated);
++   audit.audit(u,'rename_courseware',j.id);
++   return safe(updated);
++  }));
++ });
++ app.delete('/api/v1/core/courseware/:id',(q,r)=>{
++  const u=r.locals.user,j=access(u,get(q.params.id),true);
++  ok(r,store.transaction(()=>{
++   ensure(!j.published,409,'WITHDRAW_REQUIRED','请先撤回已发布的课件');
++   ensure(!['queued','converting'].includes(j.status),409,'CONVERSION_ACTIVE','请在课件转换完成后删除');
++   save({...j,deletedAt:core.iso(),deletedBy:u.id});
++   audit.audit(u,'delete_courseware',j.id);
++   return {deleted:true};
++  }));
++ });
+  app.get('/api/v1/core/courseware/:id/reader-info',async(q,r)=>{const j=access(r.locals.user,get(q.params.id));ensure(j.status==='ready',409,'NOT_READY','课件尚未就绪');r.setHeader('Cache-Control','private, no-store');ok(r,await readerInfo(j,root));});
+  app.get('/api/v1/core/courseware/:id/search',async(q,r)=>{const j=access(r.locals.user,get(q.params.id));ensure(j.status==='ready',409,'NOT_READY','课件尚未就绪');const query=z.string().trim().min(1).max(100).parse(q.query.q);r.setHeader('Cache-Control','private, no-store');ok(r,await searchReader(j,root,query));});
+@@ -45,5 +73,5 @@ export function coursewareRoutes(app,core,root=resolve(dirname(process.env.DB_PA
+   const png=readFileSync(file);const account=store.all('account').find(a=>a.user.id===r.locals.user.id);r.setHeader('Cache-Control','private, no-store');ok(r,{page,pages:j.pages,mime:'image/png',width:png.readUInt32BE(16),height:png.readUInt32BE(20),base64:png.toString('base64'),watermark:r.locals.user.displayName+' · '+(account?.username||r.locals.user.id.slice(0,8))+' · '+new Date().toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'})});
+  });
+- for(const j of store.all('courseware'))if(j.status==='ready'&&!store.get('courseware_evidence',j.id))queue=queue.then(()=>indexCourseware(core,j,root));
++ for(const j of store.all('courseware'))if(!j.deletedAt&&j.status==='ready'&&!store.get('courseware_evidence',j.id))queue=queue.then(()=>indexCourseware(core,j,root));
+  for(const j of store.all('courseware'))if(['queued','converting'].includes(j.status))save({...j,status:'failed',published:false,error:'服务重启中断了转换，请点击重新转换'});
+ }
+diff --git a/backend/dist/backend/src/group-board.js b/backend/dist/backend/src/group-board.js
+index ca3189238ed79df453c2cc7672ac28b8c6c69bc6..5f762a82528180d8b849b0959943fd34fab241df 100644
+--- a/backend/dist/backend/src/group-board.js
++++ b/backend/dist/backend/src/group-board.js
+@@ -1,8 +1,21 @@
+-import{randomUUID}from'node:crypto';import{z}from'zod';import{ensure}from'./errors.js';
+-const id=z.string().min(1).max(128),version=z.number().int().min(0),topic=z.string().trim().max(200);
+-export function unlocked(service,c){ensure(!service.settings(c).open&&!service.ratings(c).length,409,'GROUPS_LOCKED','当前评分轮次已锁定分组，请由教师关闭评分并新建轮次后调整')}
+-export function membershipEditable(service,c){ensure(!service.ratings(c).length,409,'GROUPS_LOCKED','本轮已有评分，组队已锁定，请教师新建评分轮次后调整')}
+-export function savePlan(service,u,c,raw){service.access(u,c);service.core.role(u,'teacher');const b=z.object({totalGroups:z.number().int().min(1).max(100),maxMembers:z.number().int().min(1).max(100),published:z.boolean(),topics:z.array(z.object({topic,allowStudentTopic:z.boolean()})).max(100),expectedVersion:version}).strict().parse(raw);ensure(b.topics.length===b.totalGroups,400,'INVALID_ROWS','主题行数必须与小组总数一致');return service.store.transaction(()=>{unlocked(service,c);const old=service.store.get('group_board',service.key(c));service.core.checkVersion(old?.version??0,b.expectedVersion);const all=service.groups(c),ordered=old?old.groupIds.map(i=>all.find(g=>g.id===i)).filter(Boolean):all;ensure(old||all.length<=b.totalGroups,409,'EXISTING_GROUPS','当前已有小组数量较多，请增加小组总数');ensure(ordered.slice(b.totalGroups).every(g=>!g.members.length),409,'OCCUPIED_GROUPS','不能移除已有成员的小组，请先调整成员');ensure(ordered.slice(0,b.totalGroups).every(g=>g.members.length<=b.maxMembers),409,'GROUP_OVER_CAPACITY','现有小组人数超过新上限，请先调整成员');const groupIds=[];for(let i=0;i<b.totalGroups;i++){const g=ordered[i]??{id:randomUUID(),classId:c,name:'第'+(i+1)+'组',members:[],leaderId:'',createdBy:u.id,submitted:false,version:0};const entry={...g,topic:b.topics[i].topic,allowStudentTopic:!b.topics[i].topic||b.topics[i].allowStudentTopic,boardId:service.key(c),activityId:service.activityId,version:g.version+1,updatedAt:new Date().toISOString()};service.store.put('study_group',g.id,entry);groupIds.push(g.id)}for(const g of ordered.slice(b.totalGroups)){service.store.put('group_slot_archive',g.id,g);service.store.remove('study_group',g.id)}const plan={classId:c,totalGroups:b.totalGroups,maxMembers:b.maxMembers,published:b.published,groupIds,version:(old?.version??0)+1,updatedAt:new Date().toISOString()};service.store.put('group_board',service.key(c),plan);if(service.activityId){const a=service.store.get('group_activity',service.activityId);service.store.put('group_activity',a.id,{...a,published:b.published,version:a.version+1})}return plan})}
+-export function joinLeave(service,u,c,gid,raw,join){service.access(u,c);service.core.role(u,'student');const b=z.object({expectedPlanVersion:version}).strict().parse(raw);return service.store.transaction(()=>{membershipEditable(service,c);const plan=service.store.get('group_board',service.key(c));ensure(plan?.published&&plan.groupIds.includes(gid),409,'BOARD_CLOSED','教师尚未发布分组表或小组已调整');service.core.checkVersion(plan.version,b.expectedPlanVersion);const g=service.store.get('study_group',gid);ensure(g?.classId===c,404,'NOT_FOUND','小组不存在');const roster=service.roster(u,c),me=roster.find(m=>m.studentId===u.id);ensure(me,403,'NOT_IN_ROSTER','当前账号不在本班学生名单中');if(join){const mine=service.groups(c).find(x=>x.members.some(m=>m.userId===u.id));if(mine?.id===gid)return g;ensure(!mine,409,'ALREADY_JOINED','你已加入其他小组，请先退出原小组');ensure(g.members.length<plan.maxMembers,409,'GROUP_FULL','该组已满，请选择其他组');g.members.push({userId:u.id,name:me.studentName,studentNumber:me.studentNumber});if(!g.leaderId)g.leaderId=u.id}else{ensure(g.members.some(m=>m.userId===u.id),409,'NOT_GROUP_MEMBER','你不在该小组');ensure(g.leaderId!==u.id||!g.members.some(m=>m.userId&&m.userId!==u.id),409,'TRANSFER_REQUIRED','请先转让组长并由对方接受，再退出小组');g.members=g.members.filter(m=>m.userId!==u.id);if(g.leaderId===u.id)g.leaderId=g.members.find(m=>m.userId)?.userId??''}if(g.leaderTransfer&&(!g.members.some(m=>m.userId===g.leaderTransfer.fromId)||!g.members.some(m=>m.userId===g.leaderTransfer.toId)))delete g.leaderTransfer;g.submitted=g.members.length>0;g.version++;g.updatedAt=new Date().toISOString();service.store.put('study_group',gid,g);return g})}
+-export function updateTopic(service,u,c,gid,raw){service.access(u,c);const b=z.object({topic,expectedVersion:version}).strict().parse(raw);return service.store.transaction(()=>{membershipEditable(service,c);const plan=service.store.get('group_board',service.key(c)),g=service.store.get('study_group',gid);ensure(plan?.published&&plan.groupIds.includes(gid)&&g?.classId===c,404,'NOT_FOUND','分组表未发布或小组不存在');ensure(u.role==='teacher'||g.allowStudentTopic&&g.members.some(m=>m.userId===u.id),403,'TOPIC_LOCKED','此主题由教师指定，或你尚未加入该组');service.core.checkVersion(g.version,b.expectedVersion);const next={...g,topic:b.topic,version:g.version+1,updatedAt:new Date().toISOString()};service.store.put('study_group',gid,next);return next})}
+-export function boardRoutes(app,core,service,resolve=()=>service,root='/api/v1/core/classes/:classId'){const ok=(r,d)=>r.json({ok:true,data:d,requestId:r.locals.requestId});app.put(root+'/group-board',(q,r)=>ok(r,savePlan(resolve(q),r.locals.user,id.parse(q.params.classId),q.body)));for(const action of ['join','leave'])app.post(root+'/group-board/:id/'+action,(q,r)=>ok(r,joinLeave(resolve(q),r.locals.user,id.parse(q.params.classId),id.parse(q.params.id),q.body,action==='join')));app.put(root+'/group-board/:id/topic',(q,r)=>ok(r,updateTopic(resolve(q),r.locals.user,id.parse(q.params.classId),id.parse(q.params.id),q.body)))}
++import{randomUUID}from'node:crypto';import{z}from'zod';import{ensure}from'./errors.js';
++const id=z.string().min(1).max(128),version=z.number().int().min(0),topic=z.string().trim().max(200);
++export function unlocked(service,c){ensure(!service.settings(c).open&&!service.ratings(c).length,409,'GROUPS_LOCKED','当前评分轮次已锁定分组，请由教师关闭评分并新建轮次后调整')}
++export function membershipEditable(service,c){ensure(!service.ratings(c).length,409,'GROUPS_LOCKED','本轮已有评分，组队已锁定，请教师新建评分轮次后调整')}
++export function savePlan(service,u,c,raw){service.access(u,c);service.core.role(u,'teacher');const b=z.object({totalGroups:z.number().int().min(1).max(100),maxMembers:z.number().int().min(1).max(100),published:z.boolean(),topics:z.array(z.object({topic,allowStudentTopic:z.boolean()})).max(100).optional(),themePlan:z.array(z.object({name:topic.min(1),groupCount:z.number().int().min(1).max(100)}).strict()).min(1).max(100).optional(),expectedVersion:version}).strict().parse(raw);ensure(!!b.topics!==!!b.themePlan,400,'INVALID_ROWS','请选择逐组主题或共享主题');
++if(b.themePlan){
++ const names=b.themePlan.map(row=>row.name.normalize('NFKC').toLowerCase());
++ ensure(new Set(names).size===names.length,400,'DUPLICATE_TOPIC','不同主题请填写不同名称');
++}
++const assignedCount=b.themePlan?.reduce((sum,row)=>sum+row.groupCount,0)??b.topics.length;
++ensure(assignedCount===b.totalGroups,400,'INVALID_ROWS','各主题的小组数合计必须等于小组总数');
++const topics=b.themePlan ? b.themePlan.flatMap(row =>
++ Array.from({length:row.groupCount},()=>({topic:row.name,allowStudentTopic:false}))
++) : b.topics;return service.store.transaction(()=>{unlocked(service,c);const old=service.store.get('group_board',service.key(c));service.core.checkVersion(old?.version??0,b.expectedVersion);const all=service.groups(c),ordered=old?old.groupIds.map(i=>all.find(g=>g.id===i)).filter(Boolean):all;ensure(old||all.length<=b.totalGroups,409,'EXISTING_GROUPS','当前已有小组数量较多，请增加小组总数');ensure(ordered.slice(b.totalGroups).every(g=>!g.members.length),409,'OCCUPIED_GROUPS','不能移除已有成员的小组，请先调整成员');ensure(ordered.slice(0,b.totalGroups).every(g=>g.members.length<=b.maxMembers),409,'GROUP_OVER_CAPACITY','现有小组人数超过新上限，请先调整成员');// Preserve existing assignments when only publication or capacity changes.
++const keepTopics = b.themePlan && old?.themePlan && ordered.length===b.totalGroups &&
++ old.themePlan.length===b.themePlan.length && b.themePlan.every((row,i)=>
++ row.name===old.themePlan[i].name && row.groupCount===old.themePlan[i].groupCount);
++const groupIds=[];for(let i=0;i<b.totalGroups;i++){const g=ordered[i]??{id:randomUUID(),classId:c,name:'第'+(i+1)+'组',members:[],leaderId:'',createdBy:u.id,submitted:false,version:0};const entry={...g,topic:keepTopics?g.topic:topics[i].topic,allowStudentTopic:!topics[i].topic||topics[i].allowStudentTopic,sharedTopic:!!b.themePlan,boardId:service.key(c),activityId:service.activityId,version:g.version+1,updatedAt:new Date().toISOString()};service.store.put('study_group',g.id,entry);groupIds.push(g.id)}for(const g of ordered.slice(b.totalGroups)){service.store.put('group_slot_archive',g.id,g);service.store.remove('study_group',g.id)}const plan={classId:c,totalGroups:b.totalGroups,maxMembers:b.maxMembers,published:b.published,groupIds,...(b.themePlan?{themePlan:b.themePlan}:{}),version:(old?.version??0)+1,updatedAt:new Date().toISOString()};service.store.put('group_board',service.key(c),plan);if(service.activityId){const a=service.store.get('group_activity',service.activityId);service.store.put('group_activity',a.id,{...a,published:b.published,version:a.version+1})}return plan})}
++export function joinLeave(service,u,c,gid,raw,join){service.access(u,c);service.core.role(u,'student');const b=z.object({expectedPlanVersion:version}).strict().parse(raw);return service.store.transaction(()=>{membershipEditable(service,c);const plan=service.store.get('group_board',service.key(c));ensure(plan?.published&&plan.groupIds.includes(gid),409,'BOARD_CLOSED','教师尚未发布分组表或小组已调整');service.core.checkVersion(plan.version,b.expectedPlanVersion);const g=service.store.get('study_group',gid);ensure(g?.classId===c,404,'NOT_FOUND','小组不存在');const roster=service.roster(u,c),me=roster.find(m=>m.studentId===u.id);ensure(me,403,'NOT_IN_ROSTER','当前账号不在本班学生名单中');if(join){const mine=service.groups(c).find(x=>x.members.some(m=>m.userId===u.id));if(mine?.id===gid)return g;ensure(!mine,409,'ALREADY_JOINED','你已加入其他小组，请先退出原小组');ensure(g.members.length<plan.maxMembers,409,'GROUP_FULL','该组已满，请选择其他组');g.members.push({userId:u.id,name:me.studentName,studentNumber:me.studentNumber});if(!g.leaderId)g.leaderId=u.id}else{ensure(g.members.some(m=>m.userId===u.id),409,'NOT_GROUP_MEMBER','你不在该小组');ensure(g.leaderId!==u.id||!g.members.some(m=>m.userId&&m.userId!==u.id),409,'TRANSFER_REQUIRED','请先转让组长并由对方接受，再退出小组');g.members=g.members.filter(m=>m.userId!==u.id);if(g.leaderId===u.id)g.leaderId=g.members.find(m=>m.userId)?.userId??''}if(g.leaderTransfer&&(!g.members.some(m=>m.userId===g.leaderTransfer.fromId)||!g.members.some(m=>m.userId===g.leaderTransfer.toId)))delete g.leaderTransfer;g.submitted=g.members.length>0;g.version++;g.updatedAt=new Date().toISOString();service.store.put('study_group',gid,g);return g})}
++export function updateTopic(service,u,c,gid,raw){service.access(u,c);const b=z.object({topic,expectedVersion:version}).strict().parse(raw);return service.store.transaction(()=>{membershipEditable(service,c);const plan=service.store.get('group_board',service.key(c)),g=service.store.get('study_group',gid);ensure(plan?.published&&plan.groupIds.includes(gid)&&g?.classId===c,404,'NOT_FOUND','分组表未发布或小组不存在');ensure(!g.sharedTopic,409,'TOPIC_LOCKED','共享主题请在分组表设置中统一修改');ensure(u.role==='teacher'||g.allowStudentTopic&&g.members.some(m=>m.userId===u.id),403,'TOPIC_LOCKED','此主题由教师指定，或你尚未加入该组');service.core.checkVersion(g.version,b.expectedVersion);const next={...g,topic:b.topic,version:g.version+1,updatedAt:new Date().toISOString()};service.store.put('study_group',gid,next);return next})}
++export function boardRoutes(app,core,service,resolve=()=>service,root='/api/v1/core/classes/:classId'){const ok=(r,d)=>r.json({ok:true,data:d,requestId:r.locals.requestId});app.put(root+'/group-board',(q,r)=>ok(r,savePlan(resolve(q),r.locals.user,id.parse(q.params.classId),q.body)));for(const action of ['join','leave'])app.post(root+'/group-board/:id/'+action,(q,r)=>ok(r,joinLeave(resolve(q),r.locals.user,id.parse(q.params.classId),id.parse(q.params.id),q.body,action==='join')));app.put(root+'/group-board/:id/topic',(q,r)=>ok(r,updateTopic(resolve(q),r.locals.user,id.parse(q.params.classId),id.parse(q.params.id),q.body)))}
+diff --git a/backend/dist/backend/src/group-draw.js b/backend/dist/backend/src/group-draw.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fdccb11917842120f0d65b0f294fdd0fbd99ed6
+--- /dev/null
++++ b/backend/dist/backend/src/group-draw.js
+@@ -0,0 +1,108 @@
++import { randomInt, randomUUID } from 'node:crypto';
++import { z } from 'zod';
++import { ensure } from './errors.js';
++import { listActivities } from './group-activities.js';
++
++const classId = z.string().min(1).max(128);
++const recordId = z.string().uuid();
++const activityId = z.union([z.literal('legacy'), recordId]);
++const recordKind = 'group_draw_record';
++const selection = z.object({
++    activityId,
++    topic: z.string().max(200).optional(),
++    count: z.number().int().min(1).max(100),
++    clientRequestId: recordId.optional(),
++}).strict();
++const deletions = z.object({ids:z.array(recordId).min(1).max(10000)}).strict();
++
++export function groupDrawRoutes(app, core) {
++    const base = '/api/v1/core/classes/:classId/group-draw';
++    const store = core.store;
++    const ok = (res, data) => res.json({ok:true, data, requestId:res.locals.requestId});
++    function scope(req, res) {
++        const teacher = res.locals.user;
++        core.role(teacher, 'teacher');
++        const id = classId.parse(req.params.classId);
++        core.classAccess(teacher,id);
++        return {id, teacher};
++    }
++    function candidates(id, activity) {
++        return store.all('study_group').filter(group =>
++            group.classId === id && (group.activityId ?? null) === (activity.legacy ? null : activity.id)
++            && group.submitted && group.members.length > 0
++        ).map(group => ({
++            id: group.id, name: group.name, topic: group.topic?.trim() ?? '', memberCount: group.members.length
++        }));
++    }
++    function publicRecord(record) {
++        const {id,activityId,activity,topic,groups,createdAt} = record;
++        return {id,activityId,activity,topic,groups,createdAt};
++    }
++    function belongsTo(record,id,teacher){
++        return record?.classId===id&&record.teacherId===teacher.id;
++    }
++    app.get(base, (req, res) => {
++        const {id, teacher} = scope(req, res);
++        const activities=listActivities(core,teacher,id).items;
++        ok(res, activities.map(activity => {
++            const groups = candidates(id, activity);
++            const topics = new Map();
++            for (const group of groups) topics.set(group.topic, (topics.get(group.topic) ?? 0) + 1);
++            return {
++                id: activity.id, name: activity.name, groupCount: groups.length,
++                topics: [...topics].map(([name, groupCount]) => ({name, groupCount}))
++            };
++        }));
++    });
++    app.post(base, (req, res) => {
++        const input = selection.parse(req.body);
++        const result = store.transaction(()=>{
++            const {id,teacher} = scope(req,res);
++            const drawId=input.clientRequestId??randomUUID();
++            const topic=input.topic??null;
++            const previous=store.get(recordKind,drawId);
++            if(previous){
++                ensure(belongsTo(previous,id,teacher),409,'REQUEST_MISMATCH','请求已用于其他抽签，请重试');
++                ensure(!previous.deletedAt,409,'RECORD_DELETED','本次抽签记录已删除，请重新抽签');
++                ensure(previous.activityId===input.activityId&&previous.topic===topic&&previous.groups.length===input.count,
++                    409,'REQUEST_MISMATCH','请求已用于其他抽签，请重试');
++                return {...publicRecord(previous),candidates:previous.candidates};
++            }
++            const activity=listActivities(core,teacher,id).items.find(value => value.id === input.activityId);
++            ensure(activity, 404, 'NOT_FOUND', '分组活动不存在');
++            const pool = candidates(id, activity).filter(group => topic===null || group.topic===topic);
++            ensure(pool.length >= input.count, 400, 'INSUFFICIENT_GROUPS', '可抽取的小组数量不足');
++            const candidateGroups = [...pool], groups = [];
++            while (groups.length < input.count) groups.push(pool.splice(randomInt(pool.length), 1)[0]);
++            const record={
++                id:drawId,classId:id,teacherId:teacher.id,activityId:activity.id,activity:activity.name,
++                topic,groups,candidates:candidateGroups,createdAt:core.iso(),
++            };
++            store.put(recordKind,drawId,record);
++            return {...publicRecord(record),candidates:candidateGroups};
++        });
++        ok(res,result);
++    });
++    app.get(base+'/records',(req,res)=>{
++        const {id,teacher}=scope(req,res);
++        const records=store.all(recordKind).filter(record=>!record.deletedAt&&belongsTo(record,id,teacher))
++            .sort((a,b)=>b.createdAt.localeCompare(a.createdAt)||b.id.localeCompare(a.id));
++        ok(res,records.map(publicRecord));
++    });
++    app.delete(base+'/records',(req,res)=>{
++        const {ids}=deletions.parse(req.body);
++        ensure(new Set(ids).size===ids.length,400,'DUPLICATE_IDS','记录重复');
++        const deleted=store.transaction(()=>{
++            const {id,teacher}=scope(req,res);
++            const records=ids.map(record=>store.get(recordKind,record));
++            ensure(records.every(record=>belongsTo(record,id,teacher)&&!record.deletedAt),
++                409,'RECORDS_CHANGED','记录已变化或无权删除，请刷新后重试');
++            const deletedAt=core.iso();
++            for(const record of records) store.put(recordKind,record.id,{
++                id:record.id,classId:id,teacherId:teacher.id,deletedAt
++            });
++            return records.length;
++        });
++        ok(res,{deleted});
++    });
++}
+diff --git a/backend/dist/backend/src/groups.js b/backend/dist/backend/src/groups.js
+index 8b34576ddf7f29038c6c47fbf95fefd398566c62..daabccccda2cf2f2968292d010ac3c2c2039b3fd 100644
+--- a/backend/dist/backend/src/groups.js
++++ b/backend/dist/backend/src/groups.js
+@@ -1,4 +1,4 @@
+ import {personalBonusSummary,awardPersonalBonus,awardWholeGroupBonus,revokePersonalBonus} from './group-bonus.js';
+-import {rosterOrder} from './roster-order.js';
++import {rosterOrder,orderedClassMembers} from './roster-order.js';
+ import{transferRoutes}from'./group-transfer.js';
+ import{activityRoutes}from'./group-activities.js';
+@@ -14,5 +14,5 @@ export class Groups {
+  key(c){return this.activityId?c+':'+this.activityId:c}
+  access(u,c){this.core.classAccess(u,c);ensure(!this.store.get('group_activity_removal',c+':'+(this.activityId??'legacy')),404,'ACTIVITY_DELETED','分组活动已删除');ensure(['teacher','student'].includes(u.role),403,'FORBIDDEN','仅师生可访问');if(this.activityId){const a=this.store.get('group_activity',this.activityId);ensure(a?.classId===c&&!a.deletedAt&&(u.role==='teacher'||a.published),404,'NOT_FOUND','活动不存在或尚未发布')}}
+- roster(u,c){this.access(u,c);const ids=new Map(this.store.all('student_identity').map(r=>[r.userId,r.studentNumber]));return this.store.all('member').filter(m=>m.classId===c).map(m=>({studentId:m.studentId,studentName:this.store.get('user',m.studentId)?.displayName??'',studentNumber:ids.get(m.studentId)??''}))}
++ roster(u,c){this.access(u,c);const ids=new Map(this.store.all('student_identity').map(r=>[r.userId,r.studentNumber]));return orderedClassMembers(this.store,c).map(m=>({studentId:m.studentId,studentName:this.store.get('user',m.studentId)?.displayName??'',studentNumber:ids.get(m.studentId)??''}))}
+  settings(c){return this.store.get('group_settings',this.key(c))??{classId:c,studentWeight:70,teacherWeight:30,open:false,round:1,version:0}}
+  groups(c){return this.store.all('study_group').filter(g=>g.classId===c&&(g.activityId??null)===this.activityId)}
+@@ -38,5 +38,5 @@ export class Groups {
+  configure(u,c,raw){this.access(u,c);this.core.role(u,'teacher');const b=z.object({studentWeight:z.number().int().min(0).max(100),teacherWeight:z.number().int().min(0).max(100),ratingMode:z.enum(['individual','group']).optional(),open:z.boolean(),newRound:z.boolean().optional(),expectedVersion:z.number().int().min(0)}).strict().parse(raw);ensure(b.studentWeight+b.teacherWeight===100,400,'INVALID_WEIGHTS','权重总和必须为100%');return this.store.transaction(()=>{const old=this.settings(c);this.core.checkVersion(old.version,b.expectedVersion);const mode=b.ratingMode??old.ratingMode??'individual';ensure(b.newRound||mode===(old.ratingMode??'individual')||!this.ratings(c).length,409,'MODE_LOCKED','本轮已有评分，请新建轮次后切换评分方式');if(b.open)ensure(!this.groups(c).some(g=>g.leaderTransfer),409,'TRANSFER_PENDING','请先处理待确认的组长转让');ensure(!b.newRound||!b.open,400,'ROUND_MUST_CLOSE','新轮次先保持关闭');const s={classId:c,activityId:this.activityId,studentWeight:b.studentWeight,teacherWeight:b.teacherWeight,ratingMode:mode,open:b.open,resultsPublished:b.newRound||b.open?false:!!(old.open||old.resultsPublished),round:old.round+(b.newRound?1:0),version:old.version+1};this.store.put('group_settings',this.key(c),s);return s})}
+  delegateRating(u,c,id,raw){this.access(u,c);this.core.role(u,'student');const b=z.object({action:z.enum(['invite','accept','decline','revoke']),toId:z.string().min(1).max(128).optional(),expectedRound:z.number().int(),expectedVersion:z.number().int().min(0)}).strict().parse(raw);return this.store.transaction(()=>{const s=this.settings(c),g=this.groups(c).find(x=>x.id===id);ensure(g&&g.members.some(m=>m.userId===u.id),403,'FORBIDDEN','仅本组成员可处理评分委托');ensure(s.round===b.expectedRound&&s.ratingMode==='group'&&!s.resultsPublished,409,'DELEGATION_CLOSED','当前轮次不能委托评分');const old=this.delegation(c,g);this.core.checkVersion(old?.version??0,b.expectedVersion);let d;if(b.action==='invite'){ensure(g.leaderId===u.id,403,'LEADER_REQUIRED','只有组长可以委托');ensure(b.toId!==u.id&&g.members.some(m=>m.userId===b.toId),400,'INVALID_DELEGATE','请选择本组其他成员');ensure(!old||!['pending','accepted'].includes(old.status),409,'DELEGATE_EXISTS','请先撤回当前委托');d={fromId:u.id,toId:b.toId,status:'pending'}}else{ensure(old&&old.fromId===g.leaderId&&g.members.some(m=>m.userId===old.toId),409,'STALE_DELEGATE','委托已失效');if(b.action==='revoke'){ensure(u.id===g.leaderId,403,'LEADER_REQUIRED','只有组长可撤回');d={...old,status:'revoked'}}else{ensure(old.toId===u.id&&old.status==='pending',403,'INVITEE_REQUIRED','只有受邀成员可以确认待处理委托');d={...old,status:b.action==='accept'?'accepted':'declined'}}}const key=this.key(c)+':'+s.round+':'+g.id;d={...d,id:key,classId:c,activityId:this.activityId,groupId:g.id,round:s.round,version:(old?.version??0)+1,updatedAt:new Date().toISOString()};this.store.put('group_rating_delegate',key,d);return {saved:true}})}
+- rate(u,c,id,raw){this.access(u,c);const b=z.object({score:z.number().min(0).max(100),expectedRound:z.number().int().min(1)}).strict().parse(raw);return this.store.transaction(()=>{const s=this.settings(c);ensure(s.open&&s.round===b.expectedRound,409,'SCORING_CLOSED','评分已关闭或轮次已更新');const group=this.groups(c).find(g=>g.id===id);ensure(group?.submitted,404,'NOT_FOUND','小组尚未提交');let mine=null;if(u.role==='student'){mine=this.groups(c).find(g=>g.submitted&&g.members.some(m=>m.userId===u.id));ensure(mine,403,'GROUP_REQUIRED','请先加入并提交本班小组');ensure(mine.id!==id,403,'SELF_RATING','不能给本组评分');if(s.ratingMode==='group'){const d=this.delegation(c,mine),active=d?.status==='accepted'&&d.fromId===mine.leaderId&&mine.members.some(m=>m.userId===d.toId);ensure((active?d.toId:mine.leaderId)===u.id,403,'SCORER_REQUIRED','仅组长或已接受委托的成员可代表本组评分')}}ensure(!this.groups(c).some(g=>g.leaderTransfer),409,'TRANSFER_PENDING','请先处理待确认的组长转让');const prior=this.ratings(c).find(r=>r.groupId===id&&r.role===u.role&&(u.role==='student'&&s.ratingMode==='group'?this.sourceGroup(c,r)===mine.id:r.userId===u.id));const rating={id:prior?.id??this.key(c)+':'+s.round+':'+id+':'+(u.role==='student'&&s.ratingMode==='group'?'group:'+mine.id:u.id),classId:c,round:s.round,activityId:this.activityId,groupId:id,sourceGroupId:mine?.id??null,userId:u.id,role:u.role,score:b.score,updatedAt:new Date().toISOString()};this.store.put('group_rating',rating.id,rating);return {saved:true}})}
++ rate(u,c,id,raw){this.access(u,c);const b=z.object({score:z.number().min(0).max(100),expectedRound:z.number().int().min(1)}).strict().parse(raw);return this.store.transaction(()=>{const s=this.settings(c);ensure(s.round===b.expectedRound,409,'SCORING_CLOSED','评分轮次已更新');const group=this.groups(c).find(g=>g.id===id);ensure(group?.submitted,404,'NOT_FOUND','小组尚未提交');let mine=null;if(u.role==='student'){mine=this.groups(c).find(g=>g.submitted&&g.members.some(m=>m.userId===u.id));ensure(mine,403,'GROUP_REQUIRED','请先加入并提交本班小组');ensure(mine.id!==id,403,'SELF_RATING','不能给本组评分');if(s.ratingMode==='group'){const d=this.delegation(c,mine),active=d?.status==='accepted'&&d.fromId===mine.leaderId&&mine.members.some(m=>m.userId===d.toId);ensure((active?d.toId:mine.leaderId)===u.id,403,'SCORER_REQUIRED','仅组长或已接受委托的成员可代表本组评分')}}if(u.role==='student')ensure(!this.groups(c).some(g=>g.leaderTransfer),409,'TRANSFER_PENDING','请先处理待确认的组长转让');const prior=this.ratings(c).find(r=>r.groupId===id&&r.role===u.role&&(u.role==='student'&&s.ratingMode==='group'?this.sourceGroup(c,r)===mine.id:r.userId===u.id));ensure(s.open||(u.role==='teacher'&&prior),409,'SCORING_CLOSED','评分已关闭，只能修改已保存的教师评分');const rating={id:prior?.id??this.key(c)+':'+s.round+':'+id+':'+(u.role==='student'&&s.ratingMode==='group'?'group:'+mine.id:u.id),classId:c,round:s.round,activityId:this.activityId,groupId:id,sourceGroupId:mine?.id??null,userId:u.id,role:u.role,score:b.score,updatedAt:new Date().toISOString()};this.store.put('group_rating',rating.id,rating);return {saved:true}})}
+ 
+ }
+diff --git a/backend/dist/backend/src/hands-v2.js b/backend/dist/backend/src/hands-v2.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..b67a695fb5bf2196bd042ba8b5e1cf13f552494d
+--- /dev/null
++++ b/backend/dist/backend/src/hands-v2.js
+@@ -0,0 +1,210 @@
++import {randomInt, randomUUID} from 'node:crypto';
++import {ATTENDANCE_MAX_MS} from './attendance.js';
++import {ensure} from './errors.js';
++import {keyFor} from './service.js';
++
++function draw(entries,count) {
++    const pool = entries.map((entry,index)=>({entry,weight:index<2?3:2}));
++    const winners=[];
++    while (pool.length && winners.length<count) {
++        let ticket=randomInt(pool.reduce((sum,row)=>sum+row.weight,0));
++        const index=pool.findIndex(row=>(ticket-=row.weight)<0);
++        winners.push(pool.splice(index,1)[0].entry);
++    }
++    return winners;
++}
++function candidates(store,classId,scope,sessionId) {
++    const members=store.all('member').filter(row=>row.classId===classId).map(row=>row.studentId);
++    if(scope==='all')return members;
++    ensure(['signed','absent'].includes(scope) && typeof sessionId==='string',400,'SCOPE','请选择签到场次');
++    const session=store.get('attendance_session',sessionId);
++    ensure(session && !session.deletedAt && session.classId===classId,400,'SESSION','签到场次无效');
++    const roster=new Set(session.roster.map(row=>row.studentId));
++    const signed=new Set(session.signed.map(row=>row.studentId));
++    return members.filter(id=>roster.has(id) && signed.has(id)===(scope==='signed'));
++}
++
++export function handRoutes(app, core) {
++    const {store} = core;
++    const root = '/api/v1/core/classes/:classId/hands';
++    const active = new Map();
++    const listeners = new Set();
++    const recent=new Map();
++    function remember(result){
++        if(result.endsAt+30000<=Date.now())return;
++        for(const entry of result.entries){
++            recent.set(entry.id,{id:'result-'+result.id,className:result.className,expires:result.endsAt+30000,
++                type:'result',won:result.winners.some(w=>w.id===entry.id)});
++        }
++        setTimeout(()=>{
++            for(const [id,item] of recent)if(item.expires<=Date.now())recent.delete(id);
++        },31000).unref();
++    }
++    for(const result of store.all('hand_result'))if(result.winners)remember(result);
++    let sessions=[];
++    function loadSessions(){
++        sessions=store.all('attendance_session').filter(s=>s.status==='open'&&!s.deletedAt)
++            .map(s=>({id:s.id,classId:s.classId,start:s.cycleStartedAt||s.createdAt,
++                students:new Set(s.roster.map(row=>row.studentId))}));
++    }
++    loadSessions();
++    app.use('/api/v1/core',(req,res,next)=>{
++        if(req.method==='POST' && /^\/attendance(?:-records\/[^/]+\/reopen|\/[^/]+\/close)?$/.test(req.path)){
++            res.once('finish',()=>{
++                if(res.statusCode>=300)return;
++                loadSessions();
++                for(const wake of [...listeners])if(!wake.sync)wake();
++            });
++        }
++        next();
++    });
++    const reply = (res, data) => res.set('Cache-Control','no-store').json({ok:true,data,requestId:res.locals.requestId});
++    function access(req,res,role) {
++        const user = res.locals.user;
++        core.role(user,role);
++        return core.classAccess(user,req.params.classId);
++    }
++    function finish(round) {
++        if (!round || round.endsAt > Date.now() || active.get(round.classId)?.id !== round.id) return;
++        const result=store.transaction(() => {
++            const current = store.get('hand_active',round.classId);
++            if (current?.id !== round.id) return;
++            const numbers = new Map(store.all('student_identity').map(row=>[row.userId,row.studentNumber]));
++            for (const entry of current.entries) entry.number = numbers.get(entry.id) ?? '';
++            const winners = draw(current.entries,current.count??1);
++            const winner=winners[0]??null;
++            delete current.eligible;
++            store.put('hand_result',current.id,{...current,winner,winners});
++            store.remove('hand_active',round.classId);
++            return {...current,winners};
++        });
++        active.delete(round.classId);
++        if(result){
++            remember(result);
++            for(const wake of [...listeners])if(!wake.sync)wake();
++        }
++    }
++    function track(round) {
++        active.set(round.classId,round);
++        function close() {
++            const delay = round.endsAt - Date.now();
++            if (delay > 0) return setTimeout(close,delay).unref();
++            try { finish(round); }
++            catch (error) {
++                console.error('Hand draw settlement failed',error.code);
++                setTimeout(close,1000).unref();
++            }
++        }
++        close();
++    }
++    for (const round of store.all('hand_active')) track(round);
++    function status(classId) {
++        finish(active.get(classId));
++        const round = active.get(classId);
++        return {now:Date.now(),round:round ? {id:round.id,endsAt:round.endsAt,seconds:round.seconds,target:round.count??1,scope:round.scope,sessionId:round.sessionId,count:round.entries.length} : null};
++    }
++    app.get(root,(req,res)=>{
++        const classroom = access(req,res,'teacher');
++        const state = status(classroom.id);
++        if(req.query.history==='1'){
++            state.total=candidates(store,classroom.id,'all').length;
++            state.sessions=store.all('attendance_session').filter(s=>s.classId===classroom.id&&!s.deletedAt)
++                .map(s=>({id:s.id,title:s.title,createdAt:s.createdAt,signed:s.signed.length,absent:s.roster.length-s.signed.length}))
++                .sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
++        }
++        if (req.query.history==='1' || !state.round) {
++            state.history = store.all('hand_result').filter(r=>r.classId===classroom.id)
++                .sort((a,b)=>b.startedAt-a.startedAt);
++        }
++        reply(res,state);
++    });
++    app.post(root,(req,res)=>{
++        const classroom = access(req,res,'teacher');
++        const seconds = req.body?.seconds;
++        ensure([5,10].includes(seconds),400,'INVALID_TIME','请选择 5 或 10 秒');
++        finish(active.get(classroom.id));
++        const {scope='all',count=1,sessionId}=req.body;
++        const eligible=candidates(store,classroom.id,scope,sessionId);
++        ensure(Number.isInteger(count)&&count>=1&&count<=Math.min(1000,eligible.length),400,'COUNT','候选人数不足，请调整范围或人数');
++        const startedAt = Date.now()+1000;
++        const round = {id:randomUUID(),classId:classroom.id,className:classroom.name,
++            startedAt,seconds,scope,count,eligible,sessionId:scope==='all'?undefined:sessionId,endsAt:startedAt+seconds*1000,entries:[]};
++        store.transaction(()=>{
++            ensure(!store.get('hand_active',classroom.id),409,'IN_PROGRESS','本班已有抢答进行中');
++            store.put('hand_active',classroom.id,round);
++        });
++        track(round);
++        reply(res,status(classroom.id));
++        for (const wake of [...listeners]) if (!wake.sync) wake();
++    });
++    app.get('/api/v1/core/hands/time',(req,res)=>reply(res,{now:Date.now()}));
++    app.get('/api/v1/core/hands/watch',(req,res,next)=>{
++        const user = res.locals.user;
++        core.role(user,'student');
++        const skipped = new Set(String(req.query.skip??'').split(','));
++        const sync = req.query.sync;
++        function cleanup() {
++            clearTimeout(timer);
++            listeners.delete(wake);
++        }
++        function wake() {
++            try {
++                for (const round of active.values()) {
++                    if (round.eligible && !round.eligible.includes(user.id)) continue;
++                    if (round.endsAt<=Date.now() || skipped.has(round.id)) continue;
++                    if (sync && (round.id!==sync || !round.entries.some(entry=>entry.id===user.id))) continue;
++                    const classroom=store.get('class',round.classId);
++                    if (!classroom || classroom.archivedAt || !core.sameClassEnvironment(user,classroom)
++                        || !store.get('member',keyFor(round.classId,user.id))) continue;
++                    cleanup();
++                    return reply(res,{id:round.id,classId:round.classId,className:classroom.name,
++                        seconds:round.seconds,endsAt:round.endsAt,now:Date.now(),
++                        raised:round.entries.some(entry=>entry.id===user.id)});
++                }
++                const result=recent.get(user.id);
++                if(req.query.notices==='1' && !sync && result && result.expires>Date.now() && !skipped.has(result.id)){
++                    cleanup();
++                    return reply(res,result);
++                }
++                if(req.query.notices==='1' && !sync)for(const session of sessions){
++                    const key=session.id+'@'+session.start;
++                    if(skipped.has(key)||!session.students.has(user.id)||Date.parse(session.start)+ATTENDANCE_MAX_MS<=Date.now())continue;
++                    const live=store.get('attendance_session',session.id);
++                    const classroom=store.get('class',session.classId);
++                    if(!live||live.deletedAt||live.status!=='open'||live.signed.some(row=>row.studentId===user.id)
++                        ||!classroom||classroom.archivedAt||!core.sameClassEnvironment(user,classroom)
++                        ||!store.get('member',keyFor(session.classId,user.id)))continue;
++                    cleanup();
++                    return reply(res,{type:'attendance',id:key,classId:classroom.id,className:classroom.name,title:live.title});
++                }
++            } catch(error) {cleanup();next(error);}
++        }
++        const timer=setTimeout(()=>{cleanup();reply(res,null);},req.query.notices==='1'?6000:18000);
++        res.once('close',cleanup);
++        wake.sync=sync;
++        wake.studentId=user.id;
++        listeners.add(wake);
++        wake();
++    });
++    app.post(root+'/:roundId/raise',(req,res)=>{
++        const classroom = access(req,res,'student');
++        const user = res.locals.user;
++        const round = store.transaction(()=>{
++            const current = store.get('hand_active',classroom.id);
++            const now = Date.now();
++            ensure(current?.id===req.params.roundId && now<current.endsAt,409,'ENDED','本轮抢答已结束');
++            ensure(now>=current.startedAt,409,'EARLY','请等待抢答开始');
++            ensure(!current.eligible||current.eligible.includes(user.id),403,'SCOPE','不在本轮抢答范围内');
++            if (!current.entries.some(entry=>entry.id===user.id)) {
++                current.entries.push({id:user.id,name:user.displayName,at:now});
++                store.put('hand_active',classroom.id,current);
++            }
++            return current;
++        });
++        active.set(classroom.id,round);
++        reply(res,{raised:true});
++        for (const wake of [...listeners]) {
++            if (wake.sync===round.id && wake.studentId===user.id) wake();
++        }
++    });
++}
+diff --git a/backend/dist/backend/src/homework.js b/backend/dist/backend/src/homework.js
+index 2d0df50537e39d177488a5eb4dbec54f95fb7f32..d48dc1b441bd3c74c738da388d4afd8633b4838c 100644
+--- a/backend/dist/backend/src/homework.js
++++ b/backend/dist/backend/src/homework.js
+@@ -14,10 +14,10 @@ import {QuestionnaireService} from './questionnaires.js';
+ import {AdminService} from './admin.js';
+ const downloadTickets=new Map();
+-export function homeworkDownloadRoute(app,core){app.get('/api/v1/homework-download/:ticket',(q,r)=>{const token=z.string().regex(/^[a-f0-9]{64}$/).parse(q.params.ticket),t=downloadTickets.get(token);ensure(t&&t.expiresAt>core.now(),404,'DOWNLOAD_EXPIRED','下载链接已过期，请重新打包下载');const user=core.store.get('user',t.userId),account=core.store.all('account').find(a=>a.user.id===t.userId);ensure(user?.role==='teacher'&&account&&!account.disabled&&(core.store.get('session_epoch',t.userId)?.version||0)===t.epoch,403,'FORBIDDEN','下载权限已变化，请重新登录');core.classAccess(user,t.classId);downloadTickets.delete(token);r.setHeader('Cache-Control','private,no-store');r.setHeader('Referrer-Policy','no-referrer');r.download(t.path,t.name)})}
++export function homeworkDownloadRoute(app,core){app.get('/api/v1/homework-download/:ticket',(q,r)=>{const token=z.string().regex(/^[a-f0-9]{64}$/).parse(q.params.ticket),t=downloadTickets.get(token);ensure(t&&t.expiresAt>core.now(),404,'DOWNLOAD_EXPIRED','下载链接已过期，请重新打包下载');const user=core.store.get('user',t.userId),account=core.store.all('account').find(a=>a.user.id===t.userId);ensure(user?.role==='teacher'&&account&&!account.disabled&&(core.store.get('session_epoch',t.userId)?.version||0)===t.epoch,403,'FORBIDDEN','下载权限已变化，请重新登录');core.classAccess(user,t.classId);const task=core.store.get('homework',t.homeworkId);ensure(task&&!task.deletedAt,404,'NOT_FOUND','作业不存在');downloadTickets.delete(token);r.setHeader('Cache-Control','private,no-store');r.setHeader('Referrer-Policy','no-referrer');r.download(t.path,t.name)})}
+ const run=promisify(execFile),uid=z.string().uuid(),version=z.number().int().nonnegative(),ids=z.array(uid).max(20).refine(a=>new Set(a).size===a.length),MAX=30*1024*1024;
+ export function filename(value){let s=String(value||'未命名').normalize('NFC').replace(/[\\/<>:"|?*\x00-\x1f\x7f]/g,'_').replace(/\.{2,}/g,'_').replace(/[. ]+$/g,'').trim();while(Buffer.byteLength(s)>180)s=s.slice(0,-1);if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s))s='_'+s;return s||'未命名'}
+ export function homeworkRoutes(app,core,root=resolve(dirname(process.env.DB_PATH||'work/local.sqlite'),'homework')){
+  const store=core.store,rosters=new QuestionnaireService(core),audit=new AdminService(core),ok=(r,data)=>r.json({ok:true,data,requestId:r.locals.requestId}),previewJobs=new Map(),renderJobs=new Map();
+- const get=id=>{const a=store.get('homework',uid.parse(id));ensure(a,404,'NOT_FOUND','作业不存在');return a};
++ const get=id=>{const a=store.get('homework',uid.parse(id));ensure(a&&!a.deletedAt,404,'NOT_FOUND','作业不存在');return a};
+  const file=id=>{const f=store.get('homework_file',uid.parse(id));ensure(f,404,'NOT_FOUND','文件不存在');return f};
+  const path=f=>resolve(root,'files',f.id+'.'+f.ext),save=a=>store.put('homework',a.id,a);
+@@ -29,8 +29,19 @@ export function homeworkRoutes(app,core,root=resolve(dirname(process.env.DB_PATH
+  function members(a,u){const current=rosters.members(u,a.classId),order=new Map(rosterOrder(store,a.classId).map((id,i)=>[id,i]));return [...new Map([...(a.roster||[]),...current].map(m=>[m.studentId,m])).values()].sort((a,b)=>(order.get(a.studentId)??Number.MAX_SAFE_INTEGER)-(order.get(b.studentId)??Number.MAX_SAFE_INTEGER))}
+  function editable(u,a){core.role(u,'student');access(u,a);ensure(!closed(a),409,'DEADLINE_PASSED','作业已截止，请联系教师延期');const old=submission(a,u.id);ensure(!old||a.allowModify,409,'MODIFICATION_DISABLED','教师未允许修改已提交作业')}
+- function checkFiles(u,a,list,scope){let total=0;for(const id of list){const f=file(id);ensure(f.ownerId===u.id&&f.classId===a.classId&&f.scope===scope&&f.status==='complete'&&(scope!=='student'||f.homeworkId===a.id),403,'FILE_FORBIDDEN','文件不可用于本次作业');ensure(existsSync(path(f))&&statSync(path(f)).size===f.size,409,'FILE_MISSING','附件不完整，请重新上传');total+=f.size}ensure(total<=100*1024*1024,400,'TOTAL_SIZE','每次作业附件总计不超过100MB')}
++ function checkFiles(u,a,list,scope,retained=[]){
++  let total=0;
++  for(const id of list){
++   const f=file(id);
++   const canAttach=f.ownerId===u.id||(scope==='teacher'&&retained.includes(id));
++   ensure(canAttach&&f.classId===a.classId&&f.scope===scope&&f.status==='complete'&&
++    (scope!=='student'||f.homeworkId===a.id),403,'FILE_FORBIDDEN','文件不可用于本次作业');
++   ensure(existsSync(path(f))&&statSync(path(f)).size===f.size,409,'FILE_MISSING','附件不完整，请重新上传');
++   total+=f.size;
++  }
++  ensure(total<=100*1024*1024,400,'TOTAL_SIZE','每次作业附件总计不超过100MB');
++ }
+  function gradeOf(s){if(!s)return null;const g=store.get('homework_grade',s.id);return g?{...g,status:g.submissionVersion===s.version?'graded':'review'}:null}
+- const publicSubmission=s=>s?{...s,grade:gradeOf(s),files:s.fileIds.map((id,i)=>{const f=file(id);return {...meta(f),originalName:f.name,name:base(s,get(s.homeworkId))+(s.fileIds.length>1?'-'+String(i+1).padStart(2,'0'):'')+'.'+f.ext}}),baseName:base(s,get(s.homeworkId))}:null;
+- const detail=(u,a)=>{access(u,a);const {roster,...safe}=a;return {...safe,closed:closed(a),files:a.fileIds.map(id=>meta(file(id))),...(u.role==='student'?{mySubmission:publicSubmission(submission(a,u.id))}:{})}};
++ const publicSubmission=(s,includeGrade)=>s?{...s,...(includeGrade?{grade:gradeOf(s)}:{}),files:s.fileIds.map((id,i)=>{const f=file(id);return {...meta(f),originalName:f.name,name:base(s,get(s.homeworkId))+(s.fileIds.length>1?'-'+String(i+1).padStart(2,'0'):'')+'.'+f.ext}}),baseName:base(s,get(s.homeworkId))}:null;
++ const detail=(u,a)=>{access(u,a);const {roster,...safe}=a;return {...safe,closed:closed(a),files:a.fileIds.map(id=>meta(file(id))),...(u.role==='student'?{mySubmission:publicSubmission(submission(a,u.id),false)}:{})}};
+  app.get('/api/v1/core/classes/:classId/homework-cumulative-excel',(q,r)=>{
+  const u=r.locals.user,c=q.params.classId;core.role(u,'teacher');core.classAccess(u,c);
+@@ -43,17 +54,59 @@ export function homeworkRoutes(app,core,root=resolve(dirname(process.env.DB_PATH
+  const className=core.classRecord(c).name,buf=cumulativeHomeworkWorkbook({className,tasks:meta,students,rows,generatedAt:core.iso()});r.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');r.setHeader('Cache-Control','private,no-store');r.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(filename(className)+'-累计作业情况.xlsx'));r.send(buf);
+  });
+- app.get('/api/v1/core/classes/:classId/homework',(q,r)=>{const u=r.locals.user;core.classAccess(u,q.params.classId);ensure(['teacher','student'].includes(u.role),403,'FORBIDDEN','无访问权限');ok(r,store.all('homework').filter(a=>a.classId===q.params.classId&&(u.role==='teacher'||a.state==='published')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(a=>{const {roster,...s}=a;return {...s,closed:closed(a),...(u.role==='student'?{submitted:!!submission(a,u.id)}:{submittedCount:store.all('homework_submission').filter(s=>s.homeworkId===a.id).length})}}))});
++ app.get('/api/v1/core/classes/:classId/homework',(q,r)=>{const u=r.locals.user;core.classAccess(u,q.params.classId);ensure(['teacher','student'].includes(u.role),403,'FORBIDDEN','无访问权限');ok(r,store.all('homework').filter(a=>a.classId===q.params.classId&&!a.deletedAt&&(u.role==='teacher'||a.state==='published')).sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(a=>{const {roster,...s}=a;return {...s,closed:closed(a),...(u.role==='student'?{submitted:!!submission(a,u.id)}:{submittedCount:store.all('homework_submission').filter(s=>s.homeworkId===a.id).length})}}))});
+  const input=z.object({classId:z.string().min(1).max(128),title:z.string().trim().min(1).max(150),instructions:z.string().max(30000),fileIds:ids,deadlineAt:z.iso.datetime(),allowModify:z.boolean(),expectedVersion:version}).strict();
+- function saveTask(u,raw,id){core.role(u,'teacher');const b=input.parse(raw);core.classAccess(u,b.classId);return store.transaction(()=>{const old=id?access(u,get(id),true):null;ensure(!old||old.classId===b.classId&&old.state==='draft',409,'TASK_LOCKED','已发布作业请使用延期和修改权限设置');core.checkVersion(old?.version||0,b.expectedVersion);ensure(b.instructions.trim()||b.fileIds.length,400,'EMPTY_TASK','请填写作业内容或上传作业文件');ensure(Date.parse(b.deadlineAt)>core.now(),400,'INVALID_DEADLINE','截止时间应晚于当前时间');const a={...b,id:old?.id||randomUUID(),version:(old?.version||0)+1,state:'draft',createdAt:old?.createdAt||core.iso(),createdBy:old?.createdBy||u.id,updatedAt:core.iso()};delete a.expectedVersion;checkFiles(u,a,a.fileIds,'teacher');save(a);audit.audit(u,old?'update_homework':'create_homework',a.id);return detail(u,a)})}
++ function saveTask(u,raw,id){
++  core.role(u,'teacher');
++  const {expectedVersion,...changes}=input.parse(raw);
++  core.classAccess(u,changes.classId);
++  return store.transaction(()=>{
++   const old=id?access(u,get(id),true):null;
++   ensure(!old||(old.classId===changes.classId&&['draft','withdrawn'].includes(old.state)),
++    409,'TASK_LOCKED','作业发布后请先撤回，再修改内容');
++   core.checkVersion(old?.version??0,expectedVersion);
++   ensure(changes.instructions.trim()||changes.fileIds.length,400,'EMPTY_TASK','请填写作业内容或上传作业文件');
++   const unchangedDeadline=old?.state==='withdrawn'&&Date.parse(changes.deadlineAt)===Date.parse(old.deadlineAt);
++   ensure(unchangedDeadline||Date.parse(changes.deadlineAt)>core.now(),400,'INVALID_DEADLINE','截止时间应晚于当前时间');
++   const updated={...old,...changes,id:old?.id??randomUUID(),version:expectedVersion+1,state:old?.state??'draft',
++    createdAt:old?.createdAt??core.iso(),createdBy:old?.createdBy??u.id,updatedAt:core.iso()};
++   checkFiles(u,updated,updated.fileIds,'teacher',old?.state==='withdrawn'?old.fileIds:[]);
++   save(updated);
++   audit.audit(u,old?'update_homework':'create_homework',updated.id);
++   return detail(u,updated);
++  });
++ }
+  app.post('/api/v1/core/homework',(q,r)=>ok(r,saveTask(r.locals.user,q.body)));
+  app.put('/api/v1/core/homework/:id',(q,r)=>ok(r,saveTask(r.locals.user,q.body,q.params.id)));
+  app.get('/api/v1/core/homework/:id',(q,r)=>ok(r,detail(r.locals.user,get(q.params.id))));
+- app.post('/api/v1/core/homework/:id/publish',(q,r)=>{const b=z.object({expectedVersion:version}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=access(u,get(q.params.id),true);core.checkVersion(a.version,b.expectedVersion);ensure(a.state==='draft'&&!closed(a),409,'INVALID_STATE','作业已发布或已过截止时间');const roster=rosters.members(u,a.classId);ensure(roster.length,409,'EMPTY_CLASS','该班暂无学生');const updated={...a,state:'published',publishedAt:core.iso(),roster,version:a.version+1};save(updated);audit.audit(u,'publish_homework',a.id);return detail(u,updated)}))});
+- app.put('/api/v1/core/homework/:id/settings',(q,r)=>{const b=z.object({deadlineAt:z.iso.datetime(),allowModify:z.boolean(),expectedVersion:version}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=access(u,get(q.params.id),true);core.checkVersion(a.version,b.expectedVersion);ensure(a.state==='published',409,'INVALID_STATE','请先发布作业');ensure(Date.parse(b.deadlineAt)>=Date.parse(a.deadlineAt),400,'DEADLINE_SHORTENED','已发布作业只能延长截止时间');if(b.deadlineAt!==a.deadlineAt)ensure(Date.parse(b.deadlineAt)>core.now(),400,'INVALID_DEADLINE','延期时间应晚于当前时间');const next={...a,deadlineAt:b.deadlineAt,allowModify:b.allowModify,version:a.version+1,updatedAt:core.iso()};save(next);audit.audit(u,'extend_homework',a.id);return detail(u,next)}))});
+- app.post('/api/v1/core/homework/:id/submit',(q,r)=>{const b=z.object({text:z.string().max(100000),fileIds:ids,expectedVersion:version}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=get(q.params.id);editable(u,a);const old=submission(a,u.id);core.checkVersion(old?.version||0,b.expectedVersion);ensure(b.text.trim()||b.fileIds.length,400,'EMPTY_SUBMISSION','请填写文字或上传至少一个文件');checkFiles(u,a,b.fileIds,'student');if(old)store.put('homework_submission_history',old.id+':'+old.version,old);const s={id:keyFor(a.id,u.id),homeworkId:a.id,classId:a.classId,...studentInfo(u.id),text:b.text,fileIds:b.fileIds,version:(old?.version||0)+1,submittedAt:old?.submittedAt||core.iso(),updatedAt:core.iso()};store.put('homework_submission',s.id,s);audit.audit(u,old?'resubmit_homework':'submit_homework',a.id+':'+u.id);return publicSubmission(s)}))});
++ app.post('/api/v1/core/homework/:id/publish',(q,r)=>{const b=z.object({expectedVersion:version}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=access(u,get(q.params.id),true);core.checkVersion(a.version,b.expectedVersion);ensure(['draft','withdrawn'].includes(a.state)&&!closed(a),409,'INVALID_STATE','作业已发布或已过截止时间');const roster=members(a,u);ensure(roster.length,409,'EMPTY_CLASS','该班暂无学生');const updated={...a,state:'published',publishedAt:core.iso(),roster,version:a.version+1};save(updated);audit.audit(u,'publish_homework',a.id);return detail(u,updated)}))});
++ app.put('/api/v1/core/homework/:id/settings',(q,r)=>{const b=z.object({deadlineAt:z.iso.datetime(),allowModify:z.boolean(),expectedVersion:version}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=access(u,get(q.params.id),true);core.checkVersion(a.version,b.expectedVersion);ensure(['published','withdrawn'].includes(a.state),409,'INVALID_STATE','作业尚未发布');ensure(Date.parse(b.deadlineAt)>=Date.parse(a.deadlineAt),400,'DEADLINE_SHORTENED','已发布作业只能延长截止时间');if(b.deadlineAt!==a.deadlineAt)ensure(Date.parse(b.deadlineAt)>core.now(),400,'INVALID_DEADLINE','延期时间应晚于当前时间');const next={...a,deadlineAt:b.deadlineAt,allowModify:b.allowModify,version:a.version+1,updatedAt:core.iso()};save(next);audit.audit(u,'extend_homework',a.id);return detail(u,next)}))});
++ app.post('/api/v1/core/homework/:id/withdraw',(q,r)=>{
++  const {expectedVersion}=z.object({expectedVersion:version}).strict().parse(q.body);
++  ok(r,store.transaction(()=>{
++   const u=r.locals.user,a=access(u,get(q.params.id),true);
++   core.checkVersion(a.version,expectedVersion);
++   ensure(a.state==='published',409,'INVALID_STATE','只能撤回已发布的作业');
++   const next={...a,state:'withdrawn',version:a.version+1,updatedAt:core.iso()};
++   save(next);
++   audit.audit(u,'withdraw_homework',a.id);
++   return detail(u,next);
++  }));
++ });
++ app.delete('/api/v1/core/homework/:id',(q,r)=>{
++  const {expectedVersion}=z.object({expectedVersion:version}).strict().parse(q.body);
++  ok(r,store.transaction(()=>{
++   const u=r.locals.user,a=access(u,get(q.params.id),true);
++   core.checkVersion(a.version,expectedVersion);
++   ensure(a.state!=='published',409,'WITHDRAW_REQUIRED','请先撤回已发布的作业');
++   save({...a,deletedAt:core.iso(),deletedBy:u.id,version:a.version+1});
++   audit.audit(u,'delete_homework',a.id);
++   return {deleted:true};
++  }));
++ });
++ app.post('/api/v1/core/homework/:id/submit',(q,r)=>{const b=z.object({text:z.string().max(100000),fileIds:ids,expectedVersion:version}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=get(q.params.id);editable(u,a);const old=submission(a,u.id);core.checkVersion(old?.version||0,b.expectedVersion);ensure(b.text.trim()||b.fileIds.length,400,'EMPTY_SUBMISSION','请填写文字或上传至少一个文件');checkFiles(u,a,b.fileIds,'student');if(old)store.put('homework_submission_history',old.id+':'+old.version,old);const s={id:keyFor(a.id,u.id),homeworkId:a.id,classId:a.classId,...studentInfo(u.id),text:b.text,fileIds:b.fileIds,version:(old?.version||0)+1,submittedAt:old?.submittedAt||core.iso(),updatedAt:core.iso()};store.put('homework_submission',s.id,s);audit.audit(u,old?'resubmit_homework':'submit_homework',a.id+':'+u.id);return publicSubmission(s,false)}))});
+  function overview(u,a){access(u,a,true);return members(a,u).map(m=>{const s=submission(a,m.studentId);return {...m,submitted:!!s,submittedAt:s?.submittedAt||null,updatedAt:s?.updatedAt||null,version:s?.version||0,fileCount:s?.fileIds.length||0,hasText:!!s?.text,grade:gradeOf(s)}})}
+  app.get('/api/v1/core/homework/:id/submissions',(q,r)=>{const a=get(q.params.id);ok(r,{homework:detail(r.locals.user,a),students:overview(r.locals.user,a)})});
+- app.get('/api/v1/core/homework/:id/submissions/:studentId',(q,r)=>{const a=access(r.locals.user,get(q.params.id),true);const s=submission(a,q.params.studentId);ensure(s,404,'NOT_SUBMITTED','学生尚未提交');ok(r,publicSubmission(s))});
+- app.put('/api/v1/core/homework/:id/submissions/:studentId/grade',(q,r)=>{const b=z.object({score:z.number().finite().min(0).max(100),feedback:z.string().trim().max(4000).default(''),expectedVersion:version,expectedSubmissionVersion:z.number().int().min(1)}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=access(u,get(q.params.id),true);ensure(a.state==='published',409,'NOT_PUBLISHED','请先发布作业');const s=submission(a,q.params.studentId);ensure(s,404,'NOT_SUBMITTED','学生尚未提交，不能评分');core.checkVersion(s.version,b.expectedSubmissionVersion);const old=store.get('homework_grade',s.id);core.checkVersion(old?.version??0,b.expectedVersion);if(old)store.put('homework_grade_history',s.id+':'+old.version,old);const grade={id:s.id,homeworkId:a.id,classId:a.classId,studentId:s.studentId,score:b.score,feedback:b.feedback,submissionVersion:s.version,version:(old?.version??0)+1,gradedBy:u.id,gradedAt:core.iso()};store.put('homework_grade',s.id,grade);audit.audit(u,'grade_homework',a.id+':'+s.studentId);return publicSubmission(s)}))});
++ app.get('/api/v1/core/homework/:id/submissions/:studentId',(q,r)=>{const a=access(r.locals.user,get(q.params.id),true);const s=submission(a,q.params.studentId);ensure(s,404,'NOT_SUBMITTED','学生尚未提交');ok(r,publicSubmission(s,true))});
++ app.put('/api/v1/core/homework/:id/submissions/:studentId/grade',(q,r)=>{const b=z.object({score:z.number().finite().min(0).max(100),feedback:z.string().trim().max(4000).default(''),expectedVersion:version,expectedSubmissionVersion:z.number().int().min(1)}).strict().parse(q.body);ok(r,store.transaction(()=>{const u=r.locals.user,a=access(u,get(q.params.id),true);const s=submission(a,q.params.studentId);ensure(s,404,'NOT_SUBMITTED','学生尚未提交，不能评分');core.checkVersion(s.version,b.expectedSubmissionVersion);const old=store.get('homework_grade',s.id);core.checkVersion(old?.version??0,b.expectedVersion);if(old)store.put('homework_grade_history',s.id+':'+old.version,old);const grade={id:s.id,homeworkId:a.id,classId:a.classId,studentId:s.studentId,score:b.score,feedback:b.feedback,submissionVersion:s.version,version:(old?.version??0)+1,gradedBy:u.id,gradedAt:core.iso()};store.put('homework_grade',s.id,grade);audit.audit(u,'grade_homework',a.id+':'+s.studentId);return publicSubmission(s,true)}))});
+  // Uploads live outside the public web directory; all access is authenticated.
+  const extList=['pdf','doc','docx','txt','jpg','jpeg','png','gif','webp','bmp','tif','tiff','avif','heic','heif'];
+@@ -62,5 +115,5 @@ export function homeworkRoutes(app,core,root=resolve(dirname(process.env.DB_PATH
+  app.put('/api/v1/core/homework-files/:id/chunk',(q,r)=>{const f=uploadAccess(r.locals.user,q.params.id),b=z.object({offset:z.number().int().nonnegative(),base64:z.string().max(710000).regex(/^[A-Za-z0-9+/]+={0,2}$/)}).strict().parse(q.body),bytes=Buffer.from(b.base64,'base64');ensure(f.status==='uploading'&&f.received===b.offset&&statSync(path(f)).size===f.received,409,'UPLOAD_OFFSET','上传位置不一致');ensure(bytes.length&&bytes.length<=512*1024&&f.received+bytes.length<=f.size,400,'UPLOAD_SIZE','文件分块无效');appendFileSync(path(f),bytes);store.put('homework_file',f.id,{...f,received:f.received+bytes.length});ok(r,{received:f.received+bytes.length})});
+  app.post('/api/v1/core/homework-files/:id/complete',(q,r)=>{const f=uploadAccess(r.locals.user,q.params.id);ensure(f.received===f.size&&statSync(path(f)).size===f.size,409,'UPLOAD_INCOMPLETE','文件尚未传完');store.put('homework_file',f.id,{...f,status:'complete'});ok(r,meta({...f,status:'complete'}))});
+- function readAccess(u,id){const f=file(id);ensure(f.status==='complete',409,'UPLOAD_INCOMPLETE','文件未传完');core.classAccess(u,f.classId);if(u.role==='teacher'){if(f.scope==='student')ensure(store.all('homework_submission').some(s=>s.fileIds.includes(f.id)),403,'NOT_SUBMITTED','文件尚未正式提交');return f}core.role(u,'student');if(f.scope==='student'){ensure(f.ownerId===u.id,403,'FORBIDDEN','不能查看其他学生作业');return f}ensure(store.all('homework').some(a=>a.classId===f.classId&&a.state==='published'&&a.fileIds.includes(f.id)),403,'FORBIDDEN','作业文件未发布');return f}
++ function readAccess(u,id){const f=file(id);ensure(f.status==='complete',409,'UPLOAD_INCOMPLETE','文件未传完');core.classAccess(u,f.classId);if(u.role==='teacher'){if(f.scope==='student'){get(f.homeworkId);ensure(store.all('homework_submission').some(s=>s.fileIds.includes(f.id)),403,'NOT_SUBMITTED','文件尚未正式提交')}return f}core.role(u,'student');if(f.scope==='student'){access(u,get(f.homeworkId));ensure(f.ownerId===u.id,403,'FORBIDDEN','不能查看其他学生作业');return f}ensure(store.all('homework').some(a=>a.classId===f.classId&&a.state==='published'&&a.fileIds.includes(f.id)),403,'FORBIDDEN','作业文件未发布');return f}
+  function base(s,a){return filename(s.studentNumber+'-'+s.studentName+'-'+a.title)}
+  function downloadName(f){if(f.scope==='teacher')return filename(f.name.slice(0,-f.ext.length-1))+'.'+f.ext;const a=get(f.homeworkId),s=submission(a,f.ownerId)||studentInfo(f.ownerId),list=s.fileIds||[f.id];return base(s,a)+(list.length>1?'-'+String(list.indexOf(f.id)+1).padStart(2,'0'):'')+'.'+f.ext}
+@@ -86,5 +139,5 @@ export function homeworkRoutes(app,core,root=resolve(dirname(process.env.DB_PATH
+  function archive(u,id){const job=archiveJobs.get(uid.parse(id));ensure(job&&job.ownerId===u.id,404,'NOT_FOUND','打包任务不存在或已过期，请重新打包');access(u,get(job.homeworkId),true);return job}
+  app.get('/api/v1/core/homework-archives/:id',(q,r)=>{const {ownerId,...job}=archive(r.locals.user,q.params.id);ok(r,job)});
+- app.post('/api/v1/core/homework-archives/:id/ticket',(q,r)=>{const job=archive(r.locals.user,q.params.id);ensure(job.status==='ready',409,'NOT_READY','请等待打包完成');for(const [id,t] of downloadTickets)if(t.expiresAt<=core.now())downloadTickets.delete(id);const token=randomBytes(32).toString('hex');downloadTickets.set(token,{userId:r.locals.user.id,classId:get(job.homeworkId).classId,epoch:store.get('session_epoch',r.locals.user.id)?.version||0,expiresAt:core.now()+60000,path:resolve(root,'archives',job.id,'work.zip'),name:job.name});ok(r,{url:'/api/v1/homework-download/'+token})});
++ app.post('/api/v1/core/homework-archives/:id/ticket',(q,r)=>{const job=archive(r.locals.user,q.params.id);ensure(job.status==='ready',409,'NOT_READY','请等待打包完成');for(const [id,t] of downloadTickets)if(t.expiresAt<=core.now())downloadTickets.delete(id);const token=randomBytes(32).toString('hex');downloadTickets.set(token,{userId:r.locals.user.id,homeworkId:job.homeworkId,classId:get(job.homeworkId).classId,epoch:store.get('session_epoch',r.locals.user.id)?.version||0,expiresAt:core.now()+60000,path:resolve(root,'archives',job.id,'work.zip'),name:job.name});ok(r,{url:'/api/v1/homework-download/'+token})});
+  app.get('/api/v1/core/homework-archives/:id/download',(q,r)=>{const job=archive(r.locals.user,q.params.id);ensure(job.status==='ready',409,'NOT_READY','请等待打包完成');r.setHeader('Cache-Control','private,no-store');r.download(resolve(root,'archives',job.id,'work.zip'),job.name)});
+  // Generated archives are disposable; originals and submission history are preserved.
+diff --git a/backend/dist/backend/src/message-wall.js b/backend/dist/backend/src/message-wall.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..a54351857bdc05c334e32999e6945ebec8ea10e7
+--- /dev/null
++++ b/backend/dist/backend/src/message-wall.js
+@@ -0,0 +1,190 @@
++import { randomUUID } from 'node:crypto';
++import { z } from 'zod';
++import { ensure } from './errors.js';
++import { registerWallInbox } from './wall-inbox.js';
++
++const PAGE_SIZE = 25;
++const id = z.string().uuid();
++const input = z.object({
++    text: z.string().trim().min(1).max(1000),
++    anonymous: z.boolean().default(false),
++    replyTo: id.optional(),
++    mentions: z.array(z.string().min(1).max(128)).max(12).default([]),
++}).strict();
++
++const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[\p{Z}\p{P}\p{Cf}\s]+/gu,'');
++const blockedTerms = [
++    '傻逼','煞笔','操你妈','草泥马','滚你妈','妈卖批','死全家','去死吧','我杀了你','弄死你',
++    '裸聊','约炮','卖淫','代写作业','刷单返利','博彩下注','出售身份证','fuck you',
++    ...String(process.env.MESSAGE_WALL_BLOCKED_TERMS ?? '').split(/[，,\n]/u)
++].map(normalize).filter(Boolean);
++
++export function messageWallRoutes(app, core) {
++    const store = core.store;
++    const base = '/api/v1/core/classes/:classId/message-wall';
++    const ok = (res,data) => res.json({ok:true,data,requestId:res.locals.requestId});
++    function scope(req,res) {
++        const user = res.locals.user;
++        ensure(user.role === 'teacher' || user.role === 'student',403,'FORBIDDEN','仅本班师生可以访问留言墙');
++        const classId = z.string().min(1).max(128).parse(req.params.classId);
++        core.classAccess(user,classId);
++        return {user,classId};
++    }
++    function members(classId) {
++        const classroom=core.classRecord(classId);
++        const memberIds=new Set(store.all('member').filter(row=>row.classId===classId).map(row=>row.studentId));
++        for(const row of store.all('class_teacher'))if(row.classId===classId)memberIds.add(row.teacherId);
++        if(classroom.teacherId)memberIds.add(classroom.teacherId);
++        const accounts=store.all('account').filter(account=>memberIds.has(account.user.id)&&!account.disabled&&
++            ['teacher','student'].includes(account.user.role)&&core.sameClassEnvironment(account.user,classroom)&&
++            (account.user.role!=='teacher'||core.ownsClass(account.user,classroom)));
++        const names=new Map();
++        for(const {user} of accounts)names.set(user.displayName,(names.get(user.displayName)??0)+1);
++        return accounts.map(({user,username})=>({id:user.id,name:user.displayName,role:user.role,
++            label:names.get(user.displayName)>1?user.displayName+'（'+username+'）':user.displayName
++        })).sort((a,b)=>a.role===b.role?a.label.localeCompare(b.label,'zh-CN'):a.role==='teacher'?-1:1);
++    }
++    function hasMention(text,label) {
++        const token='@'+label;
++        let index=text.indexOf(token);
++        while(index!==-1){
++            const next=text[index+token.length];
++            if(!next||/[\s\p{P}]/u.test(next))return true;
++            index=text.indexOf(token,index+token.length);
++        }
++        return false;
++    }
++    const canDelete = (message,user) => user.role === 'teacher' || message.authorId === user.id;
++    function publicMessage(message,user) {
++        const {id,text,anonymous,createdAt,authorRole,rootId,replyTo} = message;
++        return {id,text,anonymous,createdAt,authorRole,rootId,replyTo,mentions:message.mentionLabels??[],canDelete:canDelete(message,user),
++            authorName:anonymous ? '匿名同学' : message.authorName};
++    }
++    function threadItem(root,user,replyCount) {
++        if (!root || root.deletedAt) return null;
++        return {...publicMessage(root,user),replyCount};
++    }
++    const countReplies = store.db.prepare(`
++        SELECT count(*) AS total FROM records
++        WHERE kind='wall_message' AND json_extract(payload,'$.classId')=?
++          AND json_extract(payload,'$.rootId')=?
++          AND json_extract(payload,'$.deletedAt') IS NULL
++    `);
++    const threadReplies = store.db.prepare(`
++        SELECT payload FROM records
++        WHERE kind='wall_message' AND json_extract(payload,'$.classId')=?
++          AND json_extract(payload,'$.rootId')=?
++          AND json_extract(payload,'$.deletedAt') IS NULL
++    `);
++    function activeRoot(classId,rootId) {
++        const root=store.get('wall_message',rootId);
++        ensure(root?.classId===classId&&root.rootId===null&&!root.deletedAt,404,'NOT_FOUND','找不到这条留言');
++        return root;
++    }
++    function markDeleted(message, user, deletedAt) {
++        store.put('wall_message',message.id,{...message,text:null,authorName:null,mentionLabels:undefined,deletedAt,deletedBy:user.id});
++    }
++    function list(classId, rootId, before, user) {
++        const cursor = before ? store.get('wall_message', id.parse(before)) : null;
++        if (before) ensure(cursor?.classId === classId && cursor.rootId === rootId,400,'INVALID_CURSOR','留言分页位置无效');
++        const rows = store.db.prepare(`
++            WITH reply_counts AS (
++                SELECT json_extract(payload,'$.rootId') AS thread_id, count(*) AS total
++                FROM records
++                WHERE ? IS NULL AND kind='wall_message' AND json_extract(payload,'$.classId')=?
++                  AND json_extract(payload,'$.rootId') IS NOT NULL
++                  AND json_extract(payload,'$.deletedAt') IS NULL
++                GROUP BY thread_id
++            )
++            SELECT message.payload, coalesce(reply_counts.total,0) AS reply_count
++            FROM records AS message LEFT JOIN reply_counts ON message.id=reply_counts.thread_id
++            WHERE message.kind='wall_message' AND json_extract(message.payload,'$.classId')=?
++              AND json_extract(message.payload,'$.rootId') IS ?
++              AND json_extract(message.payload,'$.deletedAt') IS NULL
++              AND (? IS NULL OR (json_extract(message.payload,'$.createdAt'), message.id) < (?, ?))
++            ORDER BY json_extract(message.payload,'$.createdAt') DESC, message.id DESC LIMIT ?
++        `).all(rootId,classId,classId,rootId,cursor?.createdAt??null,cursor?.createdAt??null,cursor?.id??null,PAGE_SIZE+1);
++        const items = rows.slice(0,PAGE_SIZE).map(row=>{
++            const message=JSON.parse(row.payload);
++            return rootId===null ? threadItem(message,user,row.reply_count) : publicMessage(message,user);
++        });
++        return {items,nextCursor:rows.length > PAGE_SIZE ? items.at(-1).id : null};
++    }
++    const notify=registerWallInbox(app,core,publicMessage);
++    const before = req => id.optional().parse(req.query.before);
++    app.get(base+'/members',(req,res)=>{
++        const {classId}=scope(req,res);
++        ok(res,members(classId));
++    });
++    app.get(base, (req,res) => {
++        const {classId,user} = scope(req,res);
++        ok(res,list(classId,null,before(req),user));
++    });
++    app.get(base+'/:threadId/replies', (req,res) => {
++        const {classId,user} = scope(req,res);
++        const root=activeRoot(classId,id.parse(req.params.threadId));
++        ok(res,list(classId,root.id,before(req),user));
++    });
++    app.get(base+'/:threadId',(req,res)=>{
++        const {classId,user}=scope(req,res);
++        const root=activeRoot(classId,id.parse(req.params.threadId));
++        const replyId=id.optional().parse(req.query.replyId);
++        const reply=replyId?store.get('wall_message',replyId):null;
++        const focusReply=reply?.classId===classId&&reply.rootId===root.id&&!reply.deletedAt?publicMessage(reply,user):null;
++        ok(res,{thread:threadItem(root,user,countReplies.get(classId,root.id).total),focusReply});
++    });
++    app.delete(base+'/:messageId', (req,res) => {
++        const {classId,user} = scope(req,res);
++        const messageId = id.parse(req.params.messageId);
++        const thread = store.transaction(()=>{
++            const message = store.get('wall_message',messageId);
++            ensure(message?.classId === classId,404,'NOT_FOUND','找不到这条留言');
++            ensure(canDelete(message,user),403,'FORBIDDEN','只能删除自己的留言或回复');
++            const deletedAt=core.iso();
++            if(!message.deletedAt)markDeleted(message,user,deletedAt);
++            if(message.rootId===null){
++                for(const row of threadReplies.all(classId,messageId))markDeleted(JSON.parse(row.payload),user,deletedAt);
++                return null;
++            }
++            const root=store.get('wall_message',message.rootId);
++            return threadItem(root,user,countReplies.get(classId,message.rootId).total);
++        });
++        ok(res,{deleted:true,thread});
++    });
++    app.post(base, (req,res) => {
++        const {user,classId} = scope(req,res);
++        const body = input.parse(req.body);
++        ensure(!body.anonymous || user.role === 'student',400,'ANONYMOUS_FORBIDDEN','教师留言使用实名');
++        const normalized=normalize(body.text);
++        ensure(!blockedTerms.some(term=>normalized.includes(term)),400,'MESSAGE_BLOCKED','留言含有不适合发布的内容，请修改后重试');
++        const message = store.transaction(()=>{
++            const parent = body.replyTo ? store.get('wall_message',body.replyTo) : null;
++            if(body.replyTo){
++                ensure(parent?.classId===classId&&!parent.deletedAt,404,'NOT_FOUND','找不到要回复的留言');
++                if(parent.rootId!==null)activeRoot(classId,parent.rootId);
++            }
++            const recent = store.db.prepare(`
++                SELECT count(*) AS total FROM records WHERE kind='wall_message'
++                  AND json_extract(payload,'$.authorId')=? AND json_extract(payload,'$.createdAt')>?
++            `).get(user.id,new Date(core.now()-60000).toISOString()).total;
++            ensure(recent < 8,429,'MESSAGE_RATE_LIMIT','留言太频繁，请稍后再试');
++            const mentions=[];
++            if(body.mentions.length){
++                const directory=new Map(members(classId).map(member=>[member.id,member.label]));
++                for(const memberId of new Set(body.mentions)){
++                    const label=directory.get(memberId);
++                    ensure(label&&hasMention(body.text,label),400,'INVALID_MENTION','@ 的成员已变动或正文中缺少对应名称，请重新选人');
++                    mentions.push({memberId,label});
++                }
++            }
++            const item = {id:randomUUID(),classId,text:body.text,anonymous:body.anonymous,
++                ...(mentions.length?{mentionLabels:[...new Set(mentions.map(mention=>mention.label))]}:{}),
++                authorId:user.id,authorRole:user.role,authorName:body.anonymous?null:user.displayName,
++                createdAt:core.iso(),rootId:parent?(parent.rootId??parent.id):null,replyTo:parent?.id??null};
++            store.put('wall_message',item.id,item);
++            notify(item,parent,mentions.map(mention=>mention.memberId));
++            return item;
++        });
++        ok(res,publicMessage(message,user));
++    });
++}
+diff --git a/backend/dist/backend/src/official-live.js b/backend/dist/backend/src/official-live.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e89954b7f3a3c9d16a80f113884ca674895eebb
+--- /dev/null
++++ b/backend/dist/backend/src/official-live.js
+@@ -0,0 +1,107 @@
++import {createHash} from "node:crypto";
++import {normalizeCourseVocabulary, rank, splitEvidenceText} from "./strict-knowledge.js";
++import {readPublicPage, safeDomain, sharedWebPolicy} from "./web-knowledge.js";
++
++const host = "https://www.mee.gov.cn";
++const allowed = ["mee.gov.cn"];
++const wasteCatalogue = [
++  {url:host+"/gzk/gz/202411/t20241129_1097688.shtml",title:"国家危险废物名录（2025年版）"},
++  {url:host+"/ywdt/zbft/202411/t20241130_1097720.shtml",title:"生态环境部解读《国家危险废物名录（2025年版）》"}
++];
++const wasteCategory = /HW\s*\d{2}|医疗废物|废矿物油|废药物|废酸|废碱|废有机溶剂/g;
++function wasteListQuestion(question) {
++  const text=normalizeCourseVocabulary(question);
++  return /危险废物/.test(text) && /哪些|举例|哪几类|几类|分类|名录|类别|清单/.test(text);
++}
++function hasWasteList(evidence) {
++  return evidence.some(item=>/国家危险废物名录/.test(item.title??"")||
++    new Set((item.content??"").match(/HW\s*\d{2}/gi)).size>=2);
++}
++const nonfinal = /征求意见|征求稿|送审稿|已废止|已失效/;
++const domainTerms = /环境|污染|环评|振动|电磁|辐射|土壤|地下水|地表水|大气|噪声|排放|排污|固废|生态|温室效应|臭氧|酸雨|扩散|承载力|厌氧|废水|废气|废物|低碳|碳排放|水质|HJ\s*\d|GB(?:\/T)?\s*\d/i;
++function clean(value) {
++  return value.replace(/<(?:script|style|noscript|svg)\b[^>]*>[\s\S]*?<\/\s*(?:script|style|noscript|svg)>/gi," ")
++    .replace(/<[^>]*>/g,"").replace(/&(?:nbsp|#160);/gi," ").replace(/&amp;/gi,"&").replace(/\s+/g," ").trim();
++}
++export function officialQueries(question) {
++  const normalized = normalizeCourseVocabulary(question).replace(/[—–−－]/g,"-");
++  const standards = Array.from(normalized.matchAll(/\b(HJ|GB(?:\s*\/\s*T)?)\s*(\d{1,5})\s*-\s*(\d{2,4})\b/gi), ([,prefix,number,year]) =>
++    prefix.replace(/\s+/g,"").toUpperCase()+" "+number+"-"+year);
++  const topic = normalized
++    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi," ")
++    .replace(/https?:\/\/\S+/gi," ").replace(/\b\d{7,}\b/g," ")
++    .replace(/常见|有哪些|有什么|是什么|什么是|请问|请介绍|请说明|如何|为什么/g,"")
++    .replace(/振动污染/g,"环境振动").replace(/电磁污染/g,"电磁环境");
++  const topics = topic.split(/[、，,；;？?。\n]|以及|和(?=环境振动|电磁环境)|与(?=环境振动|电磁环境)/u)
++    .map(piece=>piece.replace(/^(?:请|麻烦)?\s*(?:简单\s*|详细\s*)?(?:介绍|解释|说明|讲解)\s*/,"").trim().slice(0,64))
++    .filter(piece=>piece.length>=2&&domainTerms.test(piece));
++  return [...new Set([...standards,...topics])].slice(0,3);
++}
++async function candidates(query,signal,read) {
++  const search = new URL("/was5/web/search",host);
++  search.search = new URLSearchParams({channelid:"270514",searchword:query,page:"1",orderby:"relevance"});
++  const html = await read(search.href,allowed,{signal,rawHtml:true});
++  const results = new Map();
++  for (const item of html.matchAll(/<li\s+class=["']li["'][^>]*>([\s\S]*?)<\/li>/gi)) {
++    const htmlItem=item[1];
++    const address=htmlItem.match(/<a\s+href=["']([^"']+)["']/i)?.[1];
++    const heading=htmlItem.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i)?.[1];
++    if(!address||!heading)continue;
++    const title=clean(heading.replace(/<em\b[^>]*>[\s\S]*?<\/em>/gi,""));
++    if(!title||nonfinal.test(title))continue;
++    let link;
++    try { link=new URL(address.replace(/^http:\/\//i,"https://"),host); } catch { continue; }
++    if(!safeDomain(link.href,allowed)||!/\.(?:s?html?)$/i.test(link.pathname))continue;
++    link.search="";link.hash="";
++    results.set(link.href,{url:link.href,title});
++    if(results.size===3)break;
++  }
++  return [...results.values()];
++}
++async function evidenceFor(query,input,signal,read,preferred = []) {
++  const results=preferred.length?preferred:await candidates(query,signal,read);
++  const readPages=await Promise.allSettled(results.map(async item=>{
++    const html=await read(item.url,allowed,{signal,rawHtml:true});
++    const article=html.match(/<div\b[^>]*class=["'][^"']*\b(?:TRS_Editor|article-content|Custom_UnionStyle)[^"']*["'][^>]*>([\s\S]*?)(?:<\/body>|$)/i)?.[1]??html;
++    const text=clean(article);
++    const key=createHash("sha256").update(item.url).digest("hex").slice(0,16);
++    const date=new Date().toISOString().slice(0,10);
++    const chunks=splitEvidenceText(text,850,140).slice(0,150).map((content,i)=>({
++      id:"web_mee_live_"+key+"_"+i,scopeId:input.courseId,topicId:"official_web",
++      title:item.title,url:item.url,version:"官网实时读取 "+date,retrievedAt:new Date().toISOString(),
++      sourceType:"mee_official",approved:true,keywords:[],content
++    }));
++    const matches=rank(query,chunks,.4);
++    if(preferred.length) {
++      const examples=e=>new Set((e.content.match(wasteCategory)??[])).size;
++      matches.sort((a,b)=>examples(b)-examples(a)||b.score-a.score);
++    }
++    return matches.slice(0,1);
++  }));
++  const evidence=readPages.flatMap(r=>r.status==="fulfilled"?r.value:[]);
++  return preferred.length?evidence:rank(query,evidence,.4).slice(0,2);
++}
++export async function officialFallback(core,input,local,{read=readPublicPage}={}) {
++  const needsCatalogue=wasteListQuestion(input.question)&&!hasWasteList(local.evidence??[]);
++  if ((local.status!=="insufficient"&&!(local.status==="supported"&&needsCatalogue))||!sharedWebPolicy(core.store).enabled) return local;
++  const queries=officialQueries(input.question);
++  if(!queries.length)return local;
++  const timeout=AbortSignal.timeout(10000);
++  const signal=input.signal?AbortSignal.any([input.signal,timeout]):timeout;
++  const tasks=needsCatalogue
++    ? [evidenceFor("国家危险废物名录",input,signal,read,wasteCatalogue),...queries.slice(0,1).map(query=>evidenceFor(query,input,signal,read))]
++    : queries.map(query=>evidenceFor(query,input,signal,read));
++  const attempts=await Promise.allSettled(tasks);
++  input.signal?.throwIfAborted();
++  // Give each separately searched topic a source before adding secondary documents.
++  const groups=attempts.map(x=>x.status==="fulfilled"?x.value:[]);
++  const seen=new Set();
++  const prioritized=needsCatalogue&&groups[0]?.length?groups[0]:[...groups.map(x=>x[0]),...groups.flatMap(x=>x.slice(1))];
++  const evidence=prioritized.filter(x=>{
++    if(!x||seen.has(x.url))return false;
++    seen.add(x.url);return true;
++  }).slice(0,4);
++  return evidence.length?{status:"supported",evidence,scoreType:"mee_live_fallback"}:{
++    ...local,message:"已检查课程资料与预存内容，并尝试检索生态环境部官网，暂未取得足够的相关正文。请补充具体概念、标准名称或官网链接。"
++  };
++}
+diff --git a/backend/dist/backend/src/provisioning.js b/backend/dist/backend/src/provisioning.js
+index e1117bae2e5df088c80c06f5f5b3baaba2a3c2bf..759ee9007f89fde0c45bd8e64cbcaf4ceb4aaf04 100644
+--- a/backend/dist/backend/src/provisioning.js
++++ b/backend/dist/backend/src/provisioning.js
+@@ -39,4 +39,5 @@ export class Provisioning {
+             }
+             const a = this.store.get('account', r.studentNumber), u = a && this.store.get('user', a.user.id), identity = this.store.get('student_identity', r.studentNumber);
++            if (a?.user.testOnly) errors.push(`第${row}行：测试账号不能导入正式班级`);
+             if (a && (a.user.role !== 'student' || a.user.displayName !== r.displayName || u?.role !== 'student' || u.displayName !== r.displayName))
+                 errors.push(`第${row}行：已有账号姓名或角色不一致`);
+@@ -65,5 +66,5 @@ export class Provisioning {
+         this.admin.require(actor);
+     else
+-        this.core.role(actor, 'teacher'); return this.store.all('managed_class').filter(m => { const c = this.store.get('class', m.id); return c && !c.archivedAt; }).map(m => this.info(m, admin ? undefined : actor)); }
++        this.core.role(actor, 'teacher'); return this.store.all('managed_class').filter(m => { const c = this.store.get('class', m.id); return c && !c.archivedAt && (admin || this.core.sameClassEnvironment(actor,c)); }).map(m => this.info(m, admin ? undefined : actor)); }
+     async commit(actor, token, raw) {
+         this.admin.require(actor);
+@@ -100,5 +101,5 @@ export class Provisioning {
+             let created = 0, reused = 0;
+             for (const name of new Set(plan.rows.map(r => r.className))) {
+-                let m = this.store.all('managed_class').find(c => c.batchName === plan.batchName && c.sourceName === name && !this.store.get("class", c.id)?.archivedAt);
++                let m = this.store.all('managed_class').find(c => c.batchName === plan.batchName && c.sourceName === name && !this.store.get("class", c.id)?.archivedAt && !this.store.get("class", c.id)?.testOnly);
+                 if (!m) {
+                     m = { id: randomUUID(), batchName: plan.batchName, sourceName: name, createdAt: this.core.iso() };
+@@ -137,4 +138,5 @@ export class Provisioning {
+             ensure(m, 404, 'NOT_FOUND', '此班级未由管理员开放');
+             const c = this.core.classRecord(classId);
++            ensure(this.core.sameClassEnvironment(actor,c), 404, "NOT_FOUND", "此班级未由管理员开放");
+             const key = keyFor(classId, actor.id);
+             ensure(!this.store.get("class_teacher_block", key), 403, "CLASS_CLAIM_REVOKED", "管理员已撤销此班级权限，请联系管理员重新分配");
+diff --git a/backend/dist/backend/src/questionnaires.js b/backend/dist/backend/src/questionnaires.js
+index ccf9be59864707b22a2886449f66141607736042..065545bdfc3e9560a342ef2dfe19bbc98c2bbbc7 100644
+--- a/backend/dist/backend/src/questionnaires.js
++++ b/backend/dist/backend/src/questionnaires.js
+@@ -1,374 +1,374 @@
+-import{saveRosterOrder}from'./roster-order.js';
+-import {validateMatrixAnswer,flattenMatrixSurvey} from './matrix.js';
+-import { randomUUID, createHash } from "node:crypto";
+-import { z } from "zod";
+-import { keyFor } from "./service.js";
+-import { LocalAuth } from "./auth.js";
+-import { ensure } from "./errors.js";
+-const option = z.string().trim().min(1).max(300);
+-export const surveyInput = z
+-    .object({
+-    classId: z.string().min(1),
+-    title: z.string().trim().min(1).max(200),
+-    questions: z
+-        .array(z
+-        .object({
+-        id: z.string().min(1).max(100),
+-        title: z.string().trim().min(1).max(3000),
+-        type: z.enum(["text", "single", "multiple", "matrix"]),
+-        required: z.boolean(),
+-        rows: z.array(z.object({id:z.string().min(1).max(100),title:z.string().trim().min(1).max(1000)}).strict()).max(50).optional(),
+-        options: z.array(option).max(50),
+-    })
+-        .strict())
+-        .min(1)
+-        .max(100),
+-    deadlineAt: z.iso.datetime().nullable(),
+-    durationMinutes: z.number().int().min(1).max(10080).nullable(),
+-    expectedVersion: z.number().int().min(0),
+-})
+-    .strict()
+-    .superRefine((v, c) => {
+-    if (new Set(v.questions.map((q) => q.id)).size !== v.questions.length)
+-        c.addIssue({ code: "custom", message: "题目ID重复" });
+-    for(const q of v.questions){if(q.type==='matrix'&&(!q.rows?.length||new Set(q.rows.map(r=>r.id)).size!==q.rows.length))c.addIssue({code:'custom',message:'矩阵须包含不重复的评分项目'});if(q.type!=='matrix'&&q.rows?.length)c.addIssue({code:'custom',message:'非矩阵题不能保存评分行'})}
+-    for (const q of v.questions)
+-        if (q.type !== "text" &&
+-            (q.options.length < 2 || new Set(q.options).size !== q.options.length))
+-            c.addIssue({ code: "custom", message: "选择题需至少两个不重复选项" });
+-});
+-const rowsSchema = z
+-    .array(z
+-    .object({
+-    studentNumber: z.string().trim().max(100),
+-    displayName: z.string().trim().max(100),
+-})
+-    .strict())
+-    .min(1)
+-    .max(1000);
+-const digest = (v) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+-export class QuestionnaireService {
+-    core;
+-    constructor(core) {
+-        this.core = core;
+-    }
+-    get store() {
+-        return this.core.store;
+-    }
+-    teacher(u, c) {
+-        this.core.role(u, "teacher");
+-        return this.core.classAccess(u, c);
+-    }
+-    get(u, id) {
+-        const s = this.store.get("survey", id);
+-        ensure(s, 404, "NOT_FOUND", "问卷不存在");
+-        this.core.classAccess(u, s.classId);
+-        ensure(u.role !== "student" || s.state !== "draft", 404, "NOT_FOUND", "问卷未发布");
+-        return s;
+-    }
+-    list(u, c) {
+-        this.core.classAccess(u, c);
+-        return this.store
+-            .all("survey")
+-            .filter((s) => s.classId === c && (u.role !== "student" || s.state !== "draft"));
+-    }
+-    deleteSurvey(u, id, expectedVersion) {
+-        return this.store.transaction(() => {
+-            const s = this.get(u, id);
+-            this.teacher(u, s.classId);
+-            this.core.checkVersion(s.version, expectedVersion);
+-            this.store.put("survey_archive", id, { survey: s, deletedAt: this.core.iso(), deletedBy: u.id });
+-            this.store.remove("survey", id);
+-            return { deleted: true };
+-        });
+-    }
+-    save(u, raw, id) {
+-        const input = surveyInput.parse(raw);
+-        this.teacher(u, input.classId);
+-        return this.store.transaction(() => {
+-            const old = id ? this.get(u, id) : undefined;
+-            ensure(!old || old.classId === input.classId, 400, "INVALID_CLASS", "不能移动问卷");
+-            ensure(!old || old.state === "draft", 409, "LOCKED", "已发布问卷不可修改，请另建草稿");
+-            this.core.checkVersion(old?.version ?? 0, input.expectedVersion);
+-            const { expectedVersion: _, ...fields } = input;
+-            const s = {
+-                ...fields,
+-                id: old?.id ?? randomUUID(),
+-                state: "draft",
+-                version: (old?.version ?? 0) + 1,
+-            };
+-            this.store.put("survey", s.id, s);
+-            return s;
+-        });
+-    }
+-    transition(u, id, version, action) {
+-        return this.store.transaction(() => {
+-            const s = this.get(u, id);
+-            this.teacher(u, s.classId);
+-            this.core.checkVersion(s.version, version);
+-            ensure(s.state === (action === "publish" ? "draft" : "published"), 409, "INVALID_STATE", "问卷状态不允许该操作");
+-            ensure(action !== "publish" ||
+-                !s.deadlineAt ||
+-                Date.parse(s.deadlineAt) > this.core.now(), 400, "EXPIRED", "截止时间必须在未来");
+-            s.state = action === "publish" ? "published" : "closed";
+-            s.version++;
+-            this.store.put("survey", id, s);
+-            return s;
+-        });
+-    }
+-    identity(id) {
+-        return (this.store
+-            .all("student_identity")
+-            .find((x) => x.userId === id)?.studentNumber ??
+-            this.store.all("account").find((x) => x.user.id === id)
+-                ?.username ??
+-            "");
+-    }
+-    expiry(s, r) {
+-        const times = [
+-            s.deadlineAt ? Date.parse(s.deadlineAt) : Infinity,
+-            s.durationMinutes
+-                ? Date.parse(r.startedAt) + s.durationMinutes * 60000
+-                : Infinity,
+-        ];
+-        const n = Math.min(...times);
+-        return Number.isFinite(n) ? new Date(n).toISOString() : null;
+-    }
+-    start(u, id) {
+-        this.core.role(u, "student");
+-        return this.store.transaction(() => {
+-            const s = this.get(u, id);
+-            const rid = keyFor(id, u.id);
+-            let r = this.store.get("survey_response", rid);
+-            ensure(r?.submittedAt || s.state === "published", 409, "CLOSED", "问卷未开放");
+-            if (!r) {
+-                ensure(!s.deadlineAt || this.core.now() < Date.parse(s.deadlineAt), 409, "EXPIRED", "已过截止时间");
+-                r = {
+-                    id: rid,
+-                    surveyId: id,
+-                    studentId: u.id,
+-                    studentNumber: this.identity(u.id),
+-                    studentName: u.displayName,
+-                    startedAt: this.core.iso(),
+-                    submittedAt: null,
+-                    answers: {},
+-                };
+-                this.store.put("survey_response", rid, r);
+-            }
+-            return {
+-                survey: s,
+-                response: r,
+-                serverNow: this.core.iso(),
+-                expiresAt: this.expiry(s, r),
+-            };
+-        });
+-    }
+-    saveDraft(u,id,raw){
+-        this.core.role(u,"student");
+-        const b=z.object({answers:z.record(z.string(),z.union([z.string().max(10000),z.array(z.string().max(300)).max(50),z.record(z.string().max(100),z.string().max(300))])),expectedVersion:z.number().int().nonnegative()}).strict().parse(raw);
+-        return this.store.transaction(()=>{
+-            const survey=this.get(u,id),rid=keyFor(id,u.id),r=this.store.get("survey_response",rid);
+-            ensure(r,409,"NOT_STARTED","请先开始作答");ensure(!r.submittedAt,409,"ALREADY_SUBMITTED","问卷已提交");
+-            ensure(survey.state==="published",409,"CLOSED","问卷已结束");const expiry=this.expiry(survey,r);ensure(!expiry||this.core.now()<Date.parse(expiry),409,"EXPIRED","已超过作答时间");
+-            this.core.checkVersion(r.draftVersion??0,b.expectedVersion);
+-            ensure(Object.keys(b.answers).every(k=>survey.questions.some(q=>q.id===k)),400,"INVALID_ANSWERS","包含未知题目");
+-            for(const q of survey.questions){const v=b.answers[q.id];if(q.type==='matrix'){validateMatrixAnswer(q,v,false);continue}if(v===undefined)continue;ensure(q.type==="multiple"?Array.isArray(v)&&new Set(v).size===v.length:typeof v==="string",400,"INVALID_ANSWERS","答案类型不匹配");if(q.type!=="text")ensure((Array.isArray(v)?v:[v]).every(x=>q.options.includes(x)),400,"INVALID_OPTIONS","选择了无效选项")}
+-            const next={...r,answers:b.answers,draftVersion:(r.draftVersion??0)+1,draftSavedAt:this.core.iso()};this.store.put("survey_response",rid,next);return {version:next.draftVersion,savedAt:next.draftSavedAt};
+-        });
+-    }
+-    submit(u, id, raw, expectedDraftVersion) {
+-        this.core.role(u, "student");
+-        const answers = z
+-            .record(z.string(), z.union([z.string().max(10000), z.array(z.string().max(300)).max(50),z.record(z.string().max(100),z.string().max(300))]))
+-            .parse(raw);
+-        return this.store.transaction(() => {
+-            const s = this.get(u, id);
+-            const rid = keyFor(id, u.id);
+-            const r = this.store.get("survey_response", rid);
+-            ensure(r, 409, "NOT_STARTED", "请先开始作答");
+-            if (r.submittedAt) {
+-                ensure(digest(r.answers) === digest(answers), 409, "ALREADY_SUBMITTED", "问卷已提交");
+-                return r;
+-            }
+-            ensure(s.state === "published", 409, "CLOSED", "问卷已结束");
+-            if((r.draftVersion??0)>0)ensure(expectedDraftVersion!==undefined,409,"DRAFT_VERSION_REQUIRED","已有自动保存草稿，请刷新页面核对后提交");
+-            if(expectedDraftVersion!==undefined)this.core.checkVersion(r.draftVersion??0,z.number().int().nonnegative().parse(expectedDraftVersion));
+-            const expiry = this.expiry(s, r);
+-            ensure(!expiry || this.core.now() < Date.parse(expiry), 409, "EXPIRED", "超过截止时间或允许作答时长，不能提交");
+-            ensure(Object.keys(answers).every((k) => s.questions.some((q) => q.id === k)), 400, "INVALID_ANSWERS", "包含未知题目");
+-            for (const q of s.questions) {
+-                const v = answers[q.id];
+-                if(q.type==='matrix'){validateMatrixAnswer(q,v,true);continue}
+-                ensure(!q.required ||
+-                    (typeof v === "string"
+-                        ? v.trim().length > 0
+-                        : Array.isArray(v) && v.length > 0), 400, "REQUIRED", "请完成必答题：" + q.title);
+-                if (v !== undefined) {
+-                    ensure(q.type === "multiple"
+-                        ? Array.isArray(v) && new Set(v).size === v.length
+-                        : typeof v === "string", 400, "INVALID_ANSWERS", "答案类型不匹配");
+-                    if (q.type !== "text")
+-                        ensure((Array.isArray(v) ? v : [v]).every((x) => q.options.includes(x)), 400, "INVALID_OPTIONS", "选择了无效选项");
+-                }
+-            }
+-            r.answers = answers;
+-            r.submittedAt = this.core.iso();
+-            this.store.put("survey_response", rid, r);
+-            return r;
+-        });
+-    }
+-    detail(u, id) {
+-        const r = this.store.get("survey_response", id);
+-        ensure(r, 404, "NOT_FOUND", "答卷不存在");
+-        const s = this.get(u, r.surveyId);
+-        ensure(u.role === "teacher" || r.studentId === u.id, 403, "FORBIDDEN", "无权访问他人答卷");
+-        const flat=flattenMatrixSurvey(s,[r]);return {survey:{...s,questions:flat.questions},response:flat.responses[0]};
+-    }
+-    members(u, c) {
+-        this.teacher(u, c);
+-        const members = this.store.all("member").filter((m) => m.classId === c);
+-        if (!members.length) return [];
+-        // Request-local indexes: preserve first-record and nullish fallback semantics.
+-        const identities = new Map();
+-        for (const row of this.store.all("student_identity"))
+-            if (!identities.has(row.userId)) identities.set(row.userId, row.studentNumber);
+-        const accounts = new Map();
+-        if (members.some((m) => identities.get(m.studentId) == null))
+-            for (const row of this.store.all("account"))
+-                if (!accounts.has(row.user.id)) accounts.set(row.user.id, row.username);
+-        return members.map((m) => ({
+-            studentId: m.studentId,
+-            studentNumber: identities.get(m.studentId) ?? accounts.get(m.studentId) ?? "",
+-            studentName: this.store.get("user", m.studentId)?.displayName ?? "",
+-        }));
+-    }
+-    stats(u, id) {
+-        const s = this.get(u, id);
+-        this.teacher(u, s.classId);
+-        const responses = this.store
+-            .all("survey_response")
+-            .filter((r) => r.surveyId === id);
+-        const flat=flattenMatrixSurvey(s,responses.filter((r)=>r.submittedAt));
+-        const done=flat.responses;
+-        const responsesByStudent = new Map();
+-        for (const response of responses)
+-            if (!responsesByStudent.has(response.studentId))
+-                responsesByStudent.set(response.studentId, response);
+-        return {
+-            survey: s,
+-            students: this.members(u, s.classId).map((m) => {
+-                const r = responsesByStudent.get(m.studentId);
+-                return {
+-                    ...m,
+-                    status: r?.submittedAt ? "已提交" : r ? "作答中" : "未开始",
+-                    responseId: r?.submittedAt ? r.id : null,
+-                };
+-            }),
+-            questions: flat.questions.map((q) => ({
+-                id: q.id,
+-                title: q.title,
+-                type: q.type,
+-                answered: done.filter((r) => {
+-                    const v = r.answers[q.id];
+-                    return Array.isArray(v) ? v.length > 0 : !!v?.trim();
+-                }).length,
+-                counts: q.options.map((name) => ({
+-                    name,
+-                    value: done.filter((r) => {
+-                        const v = r.answers[q.id];
+-                        return Array.isArray(v) ? v.includes(name) : v === name;
+-                    }).length,
+-                })),
+-                texts: q.type === "text"
+-                    ? done
+-                        .map((r) => r.answers[q.id])
+-                        .filter((x) => typeof x === "string" && !!x.trim())
+-                    : [],
+-            })),
+-        };
+-    }
+-    inspectRows(rows) {
+-        const errors = [];
+-        const seen = new Set();
+-        rows.forEach((r, i) => {
+-            if (!/^[a-zA-Z0-9_.@-]{3,100}$/.test(r.studentNumber) ||
+-                /^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(r.studentNumber))
+-                errors.push(`第${i + 1}行：学号缺失、格式无效或疑似科学计数法，请核对原始文本`);
+-            if (!r.displayName)
+-                errors.push(`第${i + 1}行：姓名缺失`);
+-            if (seen.has(r.studentNumber))
+-                errors.push(`第${i + 1}行：学号重复`);
+-            seen.add(r.studentNumber);
+-            const a = this.store.get("account", r.studentNumber);
+-            if (a &&
+-                (a.user.role !== "student" || a.user.displayName !== r.displayName))
+-                errors.push(`第${i + 1}行：学号已存在但姓名或角色不一致`);
+-            const identity = this.store.get("student_identity", r.studentNumber);
+-            if (identity &&
+-                (!a ||
+-                    identity.userId !== a.user.id ||
+-                    identity.displayName !== r.displayName))
+-                errors.push(`第${i + 1}行：学号身份记录冲突`);
+-        });
+-        return errors;
+-    }
+-    previewRoster(u, c, raw) {
+-        this.teacher(u, c);
+-        const rows = rowsSchema.parse(raw);
+-        const p = {
+-            id: randomUUID(),
+-            classId: c,
+-            actorId: u.id,
+-            rows,
+-            errors: this.inspectRows(rows),
+-            expiresAt: this.core.now() + 30 * 60000,
+-            fingerprint: digest(rows),
+-        };
+-        this.store.put("survey_roster_plan", p.id, p);
+-        return p;
+-    }
+-    async commitRoster(u, c, planId, fingerprint) {
+-        this.teacher(u, c);
+-        const p = this.store.get("survey_roster_plan", planId);
+-        ensure(p &&
+-            p.actorId === u.id &&
+-            p.classId === c &&
+-            p.fingerprint === fingerprint, 409, "INVALID_PLAN", "预览不匹配，请重新预览");
+-        const receipt = this.store.get("survey_roster_receipt", p.id);
+-        if (receipt)
+-            return receipt;
+-        ensure(this.core.now() < p.expiresAt, 409, "EXPIRED", "预览已过期");
+-        ensure(!this.inspectRows(p.rows).length, 409, "ROSTER_CONFLICT", "名单有冲突，请修改后重新预览");
+-        const auth = new LocalAuth(this.store);
+-        const prepared = new Map();
+-        for (const r of p.rows)
+-            if (!this.store.get("account", r.studentNumber))
+-                prepared.set(r.studentNumber, await auth.prepareImportedStudent(r.studentNumber, r.displayName));
+-        return this.store.transaction(() => {
+-            this.teacher(u, c);
+-            const replay = this.store.get("survey_roster_receipt", p.id);
+-            if (replay)
+-                return replay;
+-            ensure(this.core.now() < p.expiresAt && !this.inspectRows(p.rows).length, 409, "ROSTER_CONFLICT", "名单已变化或过期，请重新预览");
+-            for (const r of p.rows) {
+-                let a = this.store.get("account", r.studentNumber);
+-                if (!a) {
+-                    a = prepared.get(r.studentNumber);
+-                    auth.persistPrepared(a);
+-                }
+-                const id = keyFor(c, a.user.id);
+-                this.store.put("member", id, { id, classId: c, studentId: a.user.id });
+-                this.store.put("student_identity", r.studentNumber, {
+-                    studentNumber: r.studentNumber,
+-                    userId: a.user.id,
+-                    displayName: r.displayName,
+-                });
+-            }
+-            saveRosterOrder(this.store,c,p.rows.map(r=>this.store.get('account',r.studentNumber).user.id));
+-            const receipt = { imported: p.rows.length };
+-            this.store.put("survey_roster_receipt", p.id, receipt);
+-            return receipt;
+-        });
+-    }
+-}
+-//# sourceMappingURL=questionnaires.js.map
++import{saveRosterOrder,orderedClassMembers}from'./roster-order.js';
++import {validateMatrixAnswer,flattenMatrixSurvey} from './matrix.js';
++import { randomUUID, createHash } from "node:crypto";
++import { z } from "zod";
++import { keyFor } from "./service.js";
++import { LocalAuth } from "./auth.js";
++import { ensure } from "./errors.js";
++const option = z.string().trim().min(1).max(300);
++export const surveyInput = z
++    .object({
++    classId: z.string().min(1),
++    title: z.string().trim().min(1).max(200),
++    questions: z
++        .array(z
++        .object({
++        id: z.string().min(1).max(100),
++        title: z.string().trim().min(1).max(3000),
++        type: z.enum(["text", "single", "multiple", "matrix"]),
++        required: z.boolean(),
++        rows: z.array(z.object({id:z.string().min(1).max(100),title:z.string().trim().min(1).max(1000)}).strict()).max(50).optional(),
++        options: z.array(option).max(50),
++    })
++        .strict())
++        .min(1)
++        .max(100),
++    deadlineAt: z.iso.datetime().nullable(),
++    durationMinutes: z.number().int().min(1).max(10080).nullable(),
++    expectedVersion: z.number().int().min(0),
++})
++    .strict()
++    .superRefine((v, c) => {
++    if (new Set(v.questions.map((q) => q.id)).size !== v.questions.length)
++        c.addIssue({ code: "custom", message: "题目ID重复" });
++    for(const q of v.questions){if(q.type==='matrix'&&(!q.rows?.length||new Set(q.rows.map(r=>r.id)).size!==q.rows.length))c.addIssue({code:'custom',message:'矩阵须包含不重复的评分项目'});if(q.type!=='matrix'&&q.rows?.length)c.addIssue({code:'custom',message:'非矩阵题不能保存评分行'})}
++    for (const q of v.questions)
++        if (q.type !== "text" &&
++            (q.options.length < 2 || new Set(q.options).size !== q.options.length))
++            c.addIssue({ code: "custom", message: "选择题需至少两个不重复选项" });
++});
++const rowsSchema = z
++    .array(z
++    .object({
++    studentNumber: z.string().trim().max(100),
++    displayName: z.string().trim().max(100),
++})
++    .strict())
++    .min(1)
++    .max(1000);
++const digest = (v) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
++export class QuestionnaireService {
++    core;
++    constructor(core) {
++        this.core = core;
++    }
++    get store() {
++        return this.core.store;
++    }
++    teacher(u, c) {
++        this.core.role(u, "teacher");
++        return this.core.classAccess(u, c);
++    }
++    get(u, id) {
++        const s = this.store.get("survey", id);
++        ensure(s, 404, "NOT_FOUND", "问卷不存在");
++        this.core.classAccess(u, s.classId);
++        ensure(u.role !== "student" || s.state !== "draft", 404, "NOT_FOUND", "问卷未发布");
++        return s;
++    }
++    list(u, c) {
++        this.core.classAccess(u, c);
++        return this.store
++            .all("survey")
++            .filter((s) => s.classId === c && (u.role !== "student" || s.state !== "draft"));
++    }
++    deleteSurvey(u, id, expectedVersion) {
++        return this.store.transaction(() => {
++            const s = this.get(u, id);
++            this.teacher(u, s.classId);
++            this.core.checkVersion(s.version, expectedVersion);
++            this.store.put("survey_archive", id, { survey: s, deletedAt: this.core.iso(), deletedBy: u.id });
++            this.store.remove("survey", id);
++            return { deleted: true };
++        });
++    }
++    save(u, raw, id) {
++        const input = surveyInput.parse(raw);
++        this.teacher(u, input.classId);
++        return this.store.transaction(() => {
++            const old = id ? this.get(u, id) : undefined;
++            ensure(!old || old.classId === input.classId, 400, "INVALID_CLASS", "不能移动问卷");
++            ensure(!old || old.state === "draft", 409, "LOCKED", "已发布问卷不可修改，请另建草稿");
++            this.core.checkVersion(old?.version ?? 0, input.expectedVersion);
++            const { expectedVersion: _, ...fields } = input;
++            const s = {
++                ...fields,
++                id: old?.id ?? randomUUID(),
++                state: "draft",
++                version: (old?.version ?? 0) + 1,
++            };
++            this.store.put("survey", s.id, s);
++            return s;
++        });
++    }
++    transition(u, id, version, action) {
++        return this.store.transaction(() => {
++            const s = this.get(u, id);
++            this.teacher(u, s.classId);
++            this.core.checkVersion(s.version, version);
++            ensure(s.state === (action === "publish" ? "draft" : "published"), 409, "INVALID_STATE", "问卷状态不允许该操作");
++            ensure(action !== "publish" ||
++                !s.deadlineAt ||
++                Date.parse(s.deadlineAt) > this.core.now(), 400, "EXPIRED", "截止时间必须在未来");
++            s.state = action === "publish" ? "published" : "closed";
++            s.version++;
++            this.store.put("survey", id, s);
++            return s;
++        });
++    }
++    identity(id) {
++        return (this.store
++            .all("student_identity")
++            .find((x) => x.userId === id)?.studentNumber ??
++            this.store.all("account").find((x) => x.user.id === id)
++                ?.username ??
++            "");
++    }
++    expiry(s, r) {
++        const times = [
++            s.deadlineAt ? Date.parse(s.deadlineAt) : Infinity,
++            s.durationMinutes
++                ? Date.parse(r.startedAt) + s.durationMinutes * 60000
++                : Infinity,
++        ];
++        const n = Math.min(...times);
++        return Number.isFinite(n) ? new Date(n).toISOString() : null;
++    }
++    start(u, id) {
++        this.core.role(u, "student");
++        return this.store.transaction(() => {
++            const s = this.get(u, id);
++            const rid = keyFor(id, u.id);
++            let r = this.store.get("survey_response", rid);
++            ensure(r?.submittedAt || s.state === "published", 409, "CLOSED", "问卷未开放");
++            if (!r) {
++                ensure(!s.deadlineAt || this.core.now() < Date.parse(s.deadlineAt), 409, "EXPIRED", "已过截止时间");
++                r = {
++                    id: rid,
++                    surveyId: id,
++                    studentId: u.id,
++                    studentNumber: this.identity(u.id),
++                    studentName: u.displayName,
++                    startedAt: this.core.iso(),
++                    submittedAt: null,
++                    answers: {},
++                };
++                this.store.put("survey_response", rid, r);
++            }
++            return {
++                survey: s,
++                response: r,
++                serverNow: this.core.iso(),
++                expiresAt: this.expiry(s, r),
++            };
++        });
++    }
++    saveDraft(u,id,raw){
++        this.core.role(u,"student");
++        const b=z.object({answers:z.record(z.string(),z.union([z.string().max(10000),z.array(z.string().max(300)).max(50),z.record(z.string().max(100),z.string().max(300))])),expectedVersion:z.number().int().nonnegative()}).strict().parse(raw);
++        return this.store.transaction(()=>{
++            const survey=this.get(u,id),rid=keyFor(id,u.id),r=this.store.get("survey_response",rid);
++            ensure(r,409,"NOT_STARTED","请先开始作答");ensure(!r.submittedAt,409,"ALREADY_SUBMITTED","问卷已提交");
++            ensure(survey.state==="published",409,"CLOSED","问卷已结束");const expiry=this.expiry(survey,r);ensure(!expiry||this.core.now()<Date.parse(expiry),409,"EXPIRED","已超过作答时间");
++            this.core.checkVersion(r.draftVersion??0,b.expectedVersion);
++            ensure(Object.keys(b.answers).every(k=>survey.questions.some(q=>q.id===k)),400,"INVALID_ANSWERS","包含未知题目");
++            for(const q of survey.questions){const v=b.answers[q.id];if(q.type==='matrix'){validateMatrixAnswer(q,v,false);continue}if(v===undefined)continue;ensure(q.type==="multiple"?Array.isArray(v)&&new Set(v).size===v.length:typeof v==="string",400,"INVALID_ANSWERS","答案类型不匹配");if(q.type!=="text")ensure((Array.isArray(v)?v:[v]).every(x=>q.options.includes(x)),400,"INVALID_OPTIONS","选择了无效选项")}
++            const next={...r,answers:b.answers,draftVersion:(r.draftVersion??0)+1,draftSavedAt:this.core.iso()};this.store.put("survey_response",rid,next);return {version:next.draftVersion,savedAt:next.draftSavedAt};
++        });
++    }
++    submit(u, id, raw, expectedDraftVersion) {
++        this.core.role(u, "student");
++        const answers = z
++            .record(z.string(), z.union([z.string().max(10000), z.array(z.string().max(300)).max(50),z.record(z.string().max(100),z.string().max(300))]))
++            .parse(raw);
++        return this.store.transaction(() => {
++            const s = this.get(u, id);
++            const rid = keyFor(id, u.id);
++            const r = this.store.get("survey_response", rid);
++            ensure(r, 409, "NOT_STARTED", "请先开始作答");
++            if (r.submittedAt) {
++                ensure(digest(r.answers) === digest(answers), 409, "ALREADY_SUBMITTED", "问卷已提交");
++                return r;
++            }
++            ensure(s.state === "published", 409, "CLOSED", "问卷已结束");
++            if((r.draftVersion??0)>0)ensure(expectedDraftVersion!==undefined,409,"DRAFT_VERSION_REQUIRED","已有自动保存草稿，请刷新页面核对后提交");
++            if(expectedDraftVersion!==undefined)this.core.checkVersion(r.draftVersion??0,z.number().int().nonnegative().parse(expectedDraftVersion));
++            const expiry = this.expiry(s, r);
++            ensure(!expiry || this.core.now() < Date.parse(expiry), 409, "EXPIRED", "超过截止时间或允许作答时长，不能提交");
++            ensure(Object.keys(answers).every((k) => s.questions.some((q) => q.id === k)), 400, "INVALID_ANSWERS", "包含未知题目");
++            for (const q of s.questions) {
++                const v = answers[q.id];
++                if(q.type==='matrix'){validateMatrixAnswer(q,v,true);continue}
++                ensure(!q.required ||
++                    (typeof v === "string"
++                        ? v.trim().length > 0
++                        : Array.isArray(v) && v.length > 0), 400, "REQUIRED", "请完成必答题：" + q.title);
++                if (v !== undefined) {
++                    ensure(q.type === "multiple"
++                        ? Array.isArray(v) && new Set(v).size === v.length
++                        : typeof v === "string", 400, "INVALID_ANSWERS", "答案类型不匹配");
++                    if (q.type !== "text")
++                        ensure((Array.isArray(v) ? v : [v]).every((x) => q.options.includes(x)), 400, "INVALID_OPTIONS", "选择了无效选项");
++                }
++            }
++            r.answers = answers;
++            r.submittedAt = this.core.iso();
++            this.store.put("survey_response", rid, r);
++            return r;
++        });
++    }
++    detail(u, id) {
++        const r = this.store.get("survey_response", id);
++        ensure(r, 404, "NOT_FOUND", "答卷不存在");
++        const s = this.get(u, r.surveyId);
++        ensure(u.role === "teacher" || r.studentId === u.id, 403, "FORBIDDEN", "无权访问他人答卷");
++        const flat=flattenMatrixSurvey(s,[r]);return {survey:{...s,questions:flat.questions},response:flat.responses[0]};
++    }
++    members(u, c) {
++        this.teacher(u, c);
++        const members = orderedClassMembers(this.store, c);
++        if (!members.length) return [];
++        // Request-local indexes: preserve first-record and nullish fallback semantics.
++        const identities = new Map();
++        for (const row of this.store.all("student_identity"))
++            if (!identities.has(row.userId)) identities.set(row.userId, row.studentNumber);
++        const accounts = new Map();
++        if (members.some((m) => identities.get(m.studentId) == null))
++            for (const row of this.store.all("account"))
++                if (!accounts.has(row.user.id)) accounts.set(row.user.id, row.username);
++        return members.map((m) => ({
++            studentId: m.studentId,
++            studentNumber: identities.get(m.studentId) ?? accounts.get(m.studentId) ?? "",
++            studentName: this.store.get("user", m.studentId)?.displayName ?? "",
++        }));
++    }
++    stats(u, id) {
++        const s = this.get(u, id);
++        this.teacher(u, s.classId);
++        const responses = this.store
++            .all("survey_response")
++            .filter((r) => r.surveyId === id);
++        const flat=flattenMatrixSurvey(s,responses.filter((r)=>r.submittedAt));
++        const done=flat.responses;
++        const responsesByStudent = new Map();
++        for (const response of responses)
++            if (!responsesByStudent.has(response.studentId))
++                responsesByStudent.set(response.studentId, response);
++        return {
++            survey: s,
++            students: this.members(u, s.classId).map((m) => {
++                const r = responsesByStudent.get(m.studentId);
++                return {
++                    ...m,
++                    status: r?.submittedAt ? "已提交" : r ? "作答中" : "未开始",
++                    responseId: r?.submittedAt ? r.id : null,
++                };
++            }),
++            questions: flat.questions.map((q) => ({
++                id: q.id,
++                title: q.title,
++                type: q.type,
++                answered: done.filter((r) => {
++                    const v = r.answers[q.id];
++                    return Array.isArray(v) ? v.length > 0 : !!v?.trim();
++                }).length,
++                counts: q.options.map((name) => ({
++                    name,
++                    value: done.filter((r) => {
++                        const v = r.answers[q.id];
++                        return Array.isArray(v) ? v.includes(name) : v === name;
++                    }).length,
++                })),
++                texts: q.type === "text"
++                    ? done
++                        .map((r) => r.answers[q.id])
++                        .filter((x) => typeof x === "string" && !!x.trim())
++                    : [],
++            })),
++        };
++    }
++    inspectRows(rows) {
++        const errors = [];
++        const seen = new Set();
++        rows.forEach((r, i) => {
++            if (!/^[a-zA-Z0-9_.@-]{3,100}$/.test(r.studentNumber) ||
++                /^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(r.studentNumber))
++                errors.push(`第${i + 1}行：学号缺失、格式无效或疑似科学计数法，请核对原始文本`);
++            if (!r.displayName)
++                errors.push(`第${i + 1}行：姓名缺失`);
++            if (seen.has(r.studentNumber))
++                errors.push(`第${i + 1}行：学号重复`);
++            seen.add(r.studentNumber);
++            const a = this.store.get("account", r.studentNumber);
++            if (a &&
++                (a.user.role !== "student" || a.user.displayName !== r.displayName))
++                errors.push(`第${i + 1}行：学号已存在但姓名或角色不一致`);
++            const identity = this.store.get("student_identity", r.studentNumber);
++            if (identity &&
++                (!a ||
++                    identity.userId !== a.user.id ||
++                    identity.displayName !== r.displayName))
++                errors.push(`第${i + 1}行：学号身份记录冲突`);
++        });
++        return errors;
++    }
++    previewRoster(u, c, raw) {
++        this.teacher(u, c);
++        const rows = rowsSchema.parse(raw);
++        const p = {
++            id: randomUUID(),
++            classId: c,
++            actorId: u.id,
++            rows,
++            errors: this.inspectRows(rows),
++            expiresAt: this.core.now() + 30 * 60000,
++            fingerprint: digest(rows),
++        };
++        this.store.put("survey_roster_plan", p.id, p);
++        return p;
++    }
++    async commitRoster(u, c, planId, fingerprint) {
++        this.teacher(u, c);
++        const p = this.store.get("survey_roster_plan", planId);
++        ensure(p &&
++            p.actorId === u.id &&
++            p.classId === c &&
++            p.fingerprint === fingerprint, 409, "INVALID_PLAN", "预览不匹配，请重新预览");
++        const receipt = this.store.get("survey_roster_receipt", p.id);
++        if (receipt)
++            return receipt;
++        ensure(this.core.now() < p.expiresAt, 409, "EXPIRED", "预览已过期");
++        ensure(!this.inspectRows(p.rows).length, 409, "ROSTER_CONFLICT", "名单有冲突，请修改后重新预览");
++        const auth = new LocalAuth(this.store);
++        const prepared = new Map();
++        for (const r of p.rows)
++            if (!this.store.get("account", r.studentNumber))
++                prepared.set(r.studentNumber, await auth.prepareImportedStudent(r.studentNumber, r.displayName));
++        return this.store.transaction(() => {
++            this.teacher(u, c);
++            const replay = this.store.get("survey_roster_receipt", p.id);
++            if (replay)
++                return replay;
++            ensure(this.core.now() < p.expiresAt && !this.inspectRows(p.rows).length, 409, "ROSTER_CONFLICT", "名单已变化或过期，请重新预览");
++            for (const r of p.rows) {
++                let a = this.store.get("account", r.studentNumber);
++                if (!a) {
++                    a = prepared.get(r.studentNumber);
++                    auth.persistPrepared(a);
++                }
++                const id = keyFor(c, a.user.id);
++                this.store.put("member", id, { id, classId: c, studentId: a.user.id });
++                this.store.put("student_identity", r.studentNumber, {
++                    studentNumber: r.studentNumber,
++                    userId: a.user.id,
++                    displayName: r.displayName,
++                });
++            }
++            saveRosterOrder(this.store,c,p.rows.map(r=>this.store.get('account',r.studentNumber).user.id));
++            const receipt = { imported: p.rows.length };
++            this.store.put("survey_roster_receipt", p.id, receipt);
++            return receipt;
++        });
++    }
++}
++//# sourceMappingURL=questionnaires.js.map
+diff --git a/backend/dist/backend/src/roster-order.js b/backend/dist/backend/src/roster-order.js
+index edda2195b528a497655058795a0d63747b6b0881..f0679f789451372f35979e84a62ebe7b26ad5c64 100644
+--- a/backend/dist/backend/src/roster-order.js
++++ b/backend/dist/backend/src/roster-order.js
+@@ -1,2 +1,9 @@
+ export function rosterOrder(store,classId){const explicit=store.get('class_roster_order',classId)?.studentIds??[];const members=store.db.prepare("SELECT payload FROM records WHERE kind='member' ORDER BY rowid").all().map(r=>JSON.parse(r.payload)).filter(m=>m.classId===classId).map(m=>m.studentId);return [...new Set([...explicit,...members])];}
+ export function saveRosterOrder(store,classId,ids){store.put('class_roster_order',classId,{classId,studentIds:[...new Set([...ids,...rosterOrder(store,classId)])]});}
++
++export function orderedClassMembers(store, classId) {
++    const members = store.all('member').filter(member => member.classId === classId);
++    if (!members.length) return members;
++    const ranks = new Map(rosterOrder(store, classId).map((studentId, index) => [studentId, index]));
++    return members.sort((a, b) => ranks.get(a.studentId) - ranks.get(b.studentId));
++}
+diff --git a/backend/dist/backend/src/service.js b/backend/dist/backend/src/service.js
+index 4c00594267c42cbfce639559d349805f6a82d46e..6e7c2c1a4ac77b21d14c5331300c04aa8e010072 100644
+--- a/backend/dist/backend/src/service.js
++++ b/backend/dist/backend/src/service.js
+@@ -20,10 +20,14 @@ export class Service {
+         return c;
+     }
++    sameClassEnvironment(user, c) {
++        return !!user.testOnly === !!c.testOnly;
++    }
+     ownsClass(user, c) {
+-        return user.role === 'teacher' && (c.teacherId === user.id || !!this.store.get('class_teacher', keyFor(c.id, user.id))) &&
++        return user.role === 'teacher' && this.sameClassEnvironment(user,c) && (c.teacherId === user.id || !!this.store.get('class_teacher', keyFor(c.id, user.id))) &&
+             (!c.cohortId || !!this.store.get('cohort', c.cohortId)?.teacherIds.includes(user.id));
+     }
+     classAccess(user, classId) {
+         const c = this.classRecord(classId);
++        ensure(this.sameClassEnvironment(user,c), 404, "NOT_FOUND", "班级不存在或不可访问");
+         ensure(this.ownsClass(user, c) ||
+             (user.role === 'student' && this.store.get('member', keyFor(classId, user.id))), 403, 'FORBIDDEN', '无班级权限');
+@@ -39,5 +43,5 @@ export class Service {
+     }
+     classes(user, cohortId) {
+-        return this.store.all('class').filter(c => !c.archivedAt).filter(c => user.role === 'teacher' ? this.ownsClass(user, c) :
++        return this.store.all('class').filter(c => !c.archivedAt && this.sameClassEnvironment(user,c)).filter(c => user.role === 'teacher' ? this.ownsClass(user, c) :
+             user.role === 'student' && !!this.store.get('member', keyFor(c.id, user.id))).filter(c => !cohortId || c.cohortId === cohortId).map(c => this.info(user, c));
+     }
+@@ -62,5 +66,5 @@ export class Service {
+                 joinCode = randomBytes(8).toString('hex').toUpperCase();
+             } while (this.store.all('class').some(c => c.joinCode === joinCode));
+-            const c = { id: randomUUID(), name, teacherId: user.id, joinCode, ...(cohortId ? { cohortId } : {}) };
++            const c = { id: randomUUID(), name, teacherId: user.id, joinCode, ...(user.testOnly ? {testOnly:true} : {}), ...(cohortId ? { cohortId } : {}) };
+             this.store.put('class', c.id, c);
+             return this.info(user, c);
+@@ -70,5 +74,5 @@ export class Service {
+         this.role(user, 'student');
+         return this.store.transaction(() => {
+-            const c = this.store.all('class').find(c => !c.archivedAt && c.joinCode === joinCode);
++            const c = this.store.all('class').find(c => !c.archivedAt && this.sameClassEnvironment(user,c) && c.joinCode === joinCode);
+             ensure(c, 404, 'NOT_FOUND', '加入码无效');
+             ensure(!this.store.get('managed_class', c.id), 403, 'ADMIN_ENROLLMENT_REQUIRED', '本班名单由管理员维护，请联系管理员');
+diff --git a/backend/dist/backend/src/strict-knowledge.js b/backend/dist/backend/src/strict-knowledge.js
+index e12a106e4ee7a34698c9609efd69407bb48ef89c..a30ad3723a248ad5e0a960031febf7398c9dc119 100644
+--- a/backend/dist/backend/src/strict-knowledge.js
++++ b/backend/dist/backend/src/strict-knowledge.js
+@@ -5,10 +5,13 @@ export function isMeeUrl(value){try{const u=new URL(value);return u.protocol==='
+ export function allowedUploaded(source){return !source.url||isMeeUrl(source.url)}
+ const stop=new Set(['什么','怎么','如何','哪些','可以','请问','一下','这个','然后','是否','说明','中的','的是','有什么','为什么']);
+-export function normalizeQuery(value){return value.normalize('NFKC').toLowerCase().replace(/[—–－]/g,'-').replace(/\b(hj|gb(?:\/t)?)\s+(?=\d)/g,'$1').replace(/生态(?:环境)?(?:分区)?管控/g,'生态环境分区管控').replace(/环境评价|环评/g,'环境影响评价').replace(/(?:请问|请解释|请介绍|请说明|帮我解释|帮我介绍|帮我|详细解释|详细介绍|解释一下|介绍一下|什么是|是什么|为什么|怎么|如何|有哪些|哪些|有什么|什么|属于|哪一类|哪类|哪种|哪一种|分为几类|分几类|几类|包括|分为|类型|类别|主要|具体|一下)/g,' ').replace(/[的了呢吗呀啊]/g,' ')}
++export function normalizeCourseVocabulary(value){
++ return value.normalize('NFKC').replace(/危废(?:品|物)?/g,'危险废物');
++}
++export function normalizeQuery(value){return normalizeCourseVocabulary(value).toLowerCase().replace(/[—–－]/g,'-').replace(/\b(hj|gb(?:\/t)?)\s+(?=\d)/g,'$1').replace(/生态(?:环境)?(?:分区)?管控/g,'生态环境分区管控').replace(/环境评价|环评/g,'环境影响评价').replace(/(?:请问|请解释|请介绍|请说明|帮我解释|帮我介绍|帮我|详细解释|详细介绍|解释一下|介绍一下|什么是|是什么|为什么|怎么|如何|有哪些|哪些|有什么|什么|属于|哪一类|哪类|哪种|哪一种|分为几类|分几类|几类|包括|分为|类型|类别|主要|具体|一下)/g,' ').replace(/[的了呢吗呀啊]/g,' ')}
+ export function terms(value){const words=normalizeQuery(value).replace(/\s+/g,' ').match(/[a-z][a-z0-9.-]{1,}|[\u4e00-\u9fff]+/g)||[];return [...new Set(words.flatMap(w=>/^[\u4e00-\u9fff]+$/.test(w)&&w.length>2?Array.from({length:w.length-1},(_,i)=>w.slice(i,i+2)):[w]).filter(w=>!stop.has(w)))]}
+ export function rank(question,sources,minimum=.35){
+  const q=terms(question),identifiers=(normalizeQuery(question).match(/[a-z][a-z0-9.-]*[0-9][a-z0-9.-]*/g)||[]);if(!q.length)return [];
+  const classification=/属于|哪.*类|类型|类别|分类/.test(question);const normalized=normalizeQuery(question),generic=new Set(['标准','计算','公式','类型','分类','方法','原理','定义','解释','物质','模型','问题','相关','知识','内容','要求','最新','实施']);const words=[...new Intl.Segmenter('zh-CN',{granularity:'word'}).segment(normalized)].filter(x=>x.isWordLike&&x.segment.length>=2&&!generic.has(x.segment)).map(x=>x.segment);const trigrams=[...(normalized.match(/[\u4e00-\u9fff]{3,}/g)||[])].flatMap(w=>Array.from({length:w.length-2},(_,i)=>w.slice(i,i+3)));
+- return sources.map(s=>{const hay=s.content.normalize('NFKC').toLowerCase().replace(/[—–－]/g,'-').replace(/\s+/g,'');const title=(s.title||'').normalize('NFKC').toLowerCase().replace(/\s+/g,'');const hits=q.filter(t=>hay.includes(t)),coverage=hits.length/q.length;const coherent=!trigrams.length||trigrams.some(t=>hay.includes(t))||words.some(t=>hay.includes(t));const allowed=coherent&&identifiers.every(t=>hay.includes(t)||title.includes(t));const titleBoost=q.filter(t=>title.includes(t)).length/(q.length+Math.max(1,terms(s.title||'').length))*.3;const intentBoost=classification&&/(?:划分为|分为|分成|包括[^。；\n]{0,180}[、和及])/.test(s.content)?.18:0;const noisePenalty=(s.content.match(/\.{6,}/g)||[]).length>=3?.2:0;const scopePenalty=/信息平台|接口规范|数据库/.test(s.title||'')&&!/信息平台|接口|数据库/.test(question)?.12:0;return {...s,score:allowed?coverage+titleBoost+intentBoost-noisePenalty-scopePenalty:0,coverage:allowed?coverage:0,matched:hits.length}}).filter(s=>s.coverage>=minimum&&s.matched>=Math.min(2,q.length)).sort((a,b)=>b.score-a.score)
++ return sources.map(s=>{const hay=normalizeCourseVocabulary(s.content).toLowerCase().replace(/[—–－]/g,'-').replace(/\s+/g,'');const title=normalizeCourseVocabulary(s.title||'').toLowerCase().replace(/\s+/g,'');const hits=q.filter(t=>hay.includes(t)),coverage=hits.length/q.length;const coherent=!trigrams.length||trigrams.some(t=>hay.includes(t))||words.some(t=>hay.includes(t));const allowed=coherent&&identifiers.every(t=>hay.includes(t)||title.includes(t));const titleBoost=q.filter(t=>title.includes(t)).length/(q.length+Math.max(1,terms(s.title||'').length))*.3;const intentBoost=classification&&/(?:划分为|分为|分成|包括[^。；\n]{0,180}[、和及])/.test(s.content)?.18:0;const noisePenalty=(s.content.match(/\.{6,}/g)||[]).length>=3?.2:0;const scopePenalty=/信息平台|接口规范|数据库/.test(s.title||'')&&!/信息平台|接口|数据库/.test(question)?.12:0;return {...s,score:allowed?coverage+titleBoost+intentBoost-noisePenalty-scopePenalty:0,coverage:allowed?coverage:0,matched:hits.length}}).filter(s=>s.coverage>=minimum&&s.matched>=Math.min(2,q.length)).sort((a,b)=>b.score-a.score)
+ }
+ export function splitEvidenceText(text,size=1000,overlap=180){const result=[];for(let start=0;start<text.length;start+=size-overlap){result.push(text.slice(start,start+size));if(start+size>=text.length)break}return result}
+diff --git a/backend/dist/backend/src/teacher-student-accounts.js b/backend/dist/backend/src/teacher-student-accounts.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ac711a068e0fa8d292c2da7546dbb5a62e746f9
+--- /dev/null
++++ b/backend/dist/backend/src/teacher-student-accounts.js
+@@ -0,0 +1,117 @@
++import { randomBytes } from 'node:crypto';
++import bcrypt from 'bcryptjs';
++import { z } from 'zod';
++import { ensure } from './errors.js';
++import { keyFor } from './service.js';
++import { AdminService } from './admin.js';
++import { orderedClassMembers } from './roster-order.js';
++
++const id = z.string().min(1).max(128);
++const version = z.number().int().nonnegative();
++const name = z.string().trim().min(1).max(100);
++const studentNumber = z.string().trim().regex(/^[a-zA-Z0-9_.@-]{3,100}$/);
++const temporaryPassword = () => 'T1-' + randomBytes(12).toString('base64url');
++
++export function teacherStudentAccountRoutes(app, core, auth) {
++    const store = core.store, admin = new AdminService(core);
++    const root = '/api/v1/core/classes/:classId/student-accounts';
++    const ok = (res, data) => res.json({ok:true, data, requestId:res.locals.requestId});
++    function scope(req, res) {
++        const teacher = res.locals.user;
++        core.role(teacher, 'teacher');
++        const classId = id.parse(req.params.classId);
++        const classroom = core.classAccess(teacher, classId);
++        return {teacher, classId, classroom};
++    }
++    function canChange(teacher, classId, studentId) {
++        return store.all('member').filter(m => m.studentId === studentId && m.classId !== classId)
++            .every(m => {
++                const classroom = store.get('class', m.classId);
++                return classroom && core.ownsClass(teacher, classroom);
++            });
++    }
++    function accountFor(teacher, classId, studentId) {
++        ensure(store.get('member',keyFor(classId,studentId)),404,'NOT_FOUND','学生不在本班');
++        const account = admin.account(studentId);
++        ensure(account.user.role === 'student' && !!account.user.testOnly === !!teacher.testOnly,
++            404,'NOT_FOUND','学生账号不存在');
++        ensure(canChange(teacher,classId,studentId),403,'SHARED_ACCOUNT','该账号同时属于其他教师管理的班级，请联系管理员修改');
++        return account;
++    }
++    function row(account, identity, editable=true) {
++        return {...admin.publicAccount(account), studentNumber:identity?.studentNumber ?? account.username, editable};
++    }
++
++    app.get(root, (req, res) => {
++        const {teacher, classId} = scope(req,res);
++        const accounts = new Map(store.all('account').filter(a => a.user.role === 'student'
++            && !!a.user.testOnly === !!teacher.testOnly).map(a => [a.user.id,a]));
++        const identities = new Map(store.all('student_identity').map(i => [i.userId,i]));
++        const memberships = store.all('member');
++        const protectedIds = new Set(memberships.filter(m => m.classId !== classId).filter(m => {
++            const classroom = store.get('class',m.classId);
++            return !classroom || !core.ownsClass(teacher,classroom);
++        }).map(m => m.studentId));
++        ok(res, orderedClassMembers(store,classId).flatMap(({studentId}) => {
++            const account = accounts.get(studentId);
++            return account ? [row(account,identities.get(studentId),!protectedIds.has(studentId))] : [];
++        }));
++    });
++    app.post(root, async (req,res) => {
++        scope(req,res);
++        const input = z.object({studentNumber,displayName:name}).strict().parse(req.body);
++        const password = temporaryPassword();
++        const prepared = await auth.prepareUser(input.studentNumber,password,input.displayName,'student');
++        const data = store.transaction(() => {
++            const {teacher,classId,classroom} = scope(req,res);
++            ensure(!store.get('student_identity',input.studentNumber),409,'IDENTITY_CONFLICT','该学号已存在，请联系管理员核对');
++            prepared.mustChangePassword = true;
++            if (classroom.testOnly) prepared.user.testOnly = true;
++            auth.persistPrepared(prepared);
++            store.put('student_identity', input.studentNumber, {
++                userId:prepared.user.id, studentNumber:input.studentNumber, displayName:input.displayName
++            });
++            const memberId = keyFor(classId,prepared.user.id);
++            store.put('member',memberId,{id:memberId,classId,studentId:prepared.user.id});
++            admin.audit(teacher,'teacher_create_student_account',classId+':'+prepared.user.id);
++            return {account:row(prepared), temporaryPassword:password};
++        });
++        ok(res,data);
++    });
++    app.put(root+'/:studentId', (req,res) => {
++        const input = z.object({displayName:name,disabled:z.boolean(),expectedVersion:version}).strict().parse(req.body);
++        const studentId = id.parse(req.params.studentId);
++        ok(res,store.transaction(() => {
++            const {teacher,classId} = scope(req,res);
++            const account = accountFor(teacher,classId,studentId);
++            core.checkVersion(account.version ?? 0,input.expectedVersion);
++            const updated = {...account, user:{...account.user,displayName:input.displayName},
++                disabled:input.disabled, version:(account.version ?? 0)+1};
++            store.put('account',account.username,updated);
++            store.put('user',studentId,updated.user);
++            const identity = store.all('student_identity').find(i => i.userId === studentId);
++            if (identity) store.put('student_identity',identity.studentNumber,{...identity,displayName:input.displayName});
++            if (!account.disabled && updated.disabled) admin.bumpSessions(studentId);
++            admin.audit(teacher,input.disabled?'teacher_disable_student_account':'teacher_update_student_account',classId+':'+studentId);
++            return row(updated,identity);
++        }));
++    });
++    app.post(root+'/:studentId/reset-password', async (req,res) => {
++        const studentId = id.parse(req.params.studentId);
++        const {expectedVersion} = z.object({expectedVersion:version}).strict().parse(req.body);
++        const initial = scope(req,res);
++        accountFor(initial.teacher,initial.classId,studentId);
++        const password = temporaryPassword();
++        const passwordHash = await bcrypt.hash(password,12);
++        ok(res,store.transaction(() => {
++            const {teacher,classId} = scope(req,res);
++            const account = accountFor(teacher,classId,studentId);
++            core.checkVersion(account.version ?? 0,expectedVersion);
++            const updated = {...account,passwordHash,mustChangePassword:true,version:(account.version ?? 0)+1};
++            store.put('account',account.username,updated);
++            admin.bumpSessions(studentId);
++            admin.audit(teacher,'teacher_reset_student_password',classId+':'+studentId);
++            return {account:row(updated,store.all('student_identity').find(i => i.userId === studentId)),temporaryPassword:password};
++        }));
++    });
++}
+diff --git a/backend/dist/backend/src/wall-inbox.js b/backend/dist/backend/src/wall-inbox.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e00017fd1bb8fcdb38ac72142a1cb99efc942b3
+--- /dev/null
++++ b/backend/dist/backend/src/wall-inbox.js
+@@ -0,0 +1,117 @@
++import {z} from 'zod';
++import {ensure} from './errors.js';
++
++const PAGE_SIZE=25;
++const id=z.string().uuid();
++const kind='wall_notification';
++const key=(userId,messageId)=>userId+':'+messageId;
++const readInput=z.union([
++    z.object({all:z.literal(true)}).strict(),
++    z.object({ids:z.array(id).min(1).max(100)}).strict(),
++]);
++
++export function registerWallInbox(app,core,publicMessage){
++    const store=core.store;
++    const base='/api/v1/core/message-wall';
++    const ok=(res,data)=>res.json({ok:true,data,requestId:res.locals.requestId});
++    const notices=store.db.prepare("SELECT payload FROM records WHERE kind='wall_notification' AND id>=? AND id<?");
++    const unreadNotices=store.db.prepare("SELECT payload FROM records WHERE kind='wall_notification' AND id>=? AND id<? AND json_extract(payload,'$.readAt') IS NULL");
++    const ownMessages=store.db.prepare("SELECT payload FROM records WHERE kind='wall_message' AND json_extract(payload,'$.authorId')=?");
++    function scope(res){
++        const user=res.locals.user;
++        ensure(['teacher','student'].includes(user.role),403,'FORBIDDEN','仅师生可以查看自己的消息');
++        return {user,classes:new Map(core.classes(user).map(course=>[course.id,course.name]))};
++    }
++    function active(message,classes){
++        if(!message||message.deletedAt||!classes.has(message.classId))return false;
++        if(message.rootId===null)return true;
++        const root=store.get('wall_message',message.rootId);
++        return root?.classId===message.classId&&root.rootId===null&&!root.deletedAt;
++    }
++    function recipients(message,parent,mentionedIds=[],readAt=null){
++        const byId=new Map();
++        if(parent&&parent.authorId!==message.authorId)byId.set(parent.authorId,['reply']);
++        for(const recipient of mentionedIds){
++            if(recipient!==message.authorId) {
++                byId.set(recipient,[...(byId.get(recipient)??[]),'mention']);
++            }
++        }
++        for(const [recipientId,reasons] of byId){
++            const entryKey=key(recipientId,message.id);
++            if(!store.get(kind,entryKey)){
++                store.put(kind,entryKey,{id:message.id,classId:message.classId,createdAt:message.createdAt,reasons,readAt});
++            }
++        }
++    }
++    if(!store.get('wall_settings','inbox_history_v1')){
++        store.transaction(()=>{
++            if(store.get('wall_settings','inbox_history_v1'))return;
++            const messages=store.all('wall_message');
++            const byId=new Map(messages.map(message=>[message.id,message]));
++            const importedAt=core.iso();
++            for(const message of messages){
++                if(message.deletedAt||!message.replyTo)continue;
++                const root=byId.get(message.rootId),parent=byId.get(message.replyTo);
++                if(root?.classId===message.classId&&!root.deletedAt&&parent?.classId===message.classId){
++                    recipients(message,parent,[],importedAt);
++                }
++            }
++            store.put('wall_settings','inbox_history_v1',{importedAt});
++        });
++    }
++    function notificationRows(user,classes,{onlyUnread=false}={}){
++        return (onlyUnread?unreadNotices:notices).all(user.id+':',user.id+';').flatMap(({payload})=>{
++            const notification=JSON.parse(payload);
++            if(!classes.has(notification.classId))return [];
++            const message=store.get('wall_message',notification.id);
++            if(!active(message,classes))return [];
++            return [{...notification,className:classes.get(notification.classId),
++                message:publicMessage(message,user)}];
++        });
++    }
++    function page(rows,before){
++        rows.sort((a,b)=>b.createdAt.localeCompare(a.createdAt)||b.id.localeCompare(a.id));
++        const filtered=before?rows.filter(row=>row.createdAt<before.createdAt||
++            (row.createdAt===before.createdAt&&row.id<before.id)):rows;
++        const items=filtered.slice(0,PAGE_SIZE);
++        return {items,nextCursor:filtered.length>PAGE_SIZE?items.at(-1).id:null};
++    }
++    app.get(base+'/mine',(req,res)=>{
++        const {user,classes}=scope(res);
++        const before=id.optional().parse(req.query.before);
++        const cursor=before?store.get('wall_message',before):null;
++        if(before)ensure(cursor?.authorId===user.id,400,'INVALID_CURSOR','留言分页位置无效');
++        const rows=ownMessages.all(user.id).map(row=>JSON.parse(row.payload)).filter(message=>active(message,classes))
++            .map(message=>({...publicMessage(message,user),classId:message.classId,className:classes.get(message.classId)}));
++        ok(res,page(rows,cursor));
++    });
++    app.get(base+'/notifications',(req,res)=>{
++        const {user,classes}=scope(res);
++        const before=id.optional().parse(req.query.before);
++        const cursor=before?store.get(kind,key(user.id,before)):null;
++        if(before)ensure(cursor,400,'INVALID_CURSOR','消息分页位置无效');
++        ok(res,page(notificationRows(user,classes),cursor));
++    });
++    app.get(base+'/unread',(_req,res)=>{
++        const {user,classes}=scope(res);
++        const count=notificationRows(user,classes,{onlyUnread:true}).length;
++        ok(res,{count});
++    });
++    app.post(base+'/notifications/read',(req,res)=>{
++        const {user,classes}=scope(res);
++        const input=readInput.parse(req.body);
++        const ids=new Set(input.ids??[]);
++        ok(res,store.transaction(()=>{
++            const readAt=core.iso();
++            let changed=0;
++            for(const row of notificationRows(user,classes)){
++                if(row.readAt||(!input.all&&!ids.has(row.id)))continue;
++                const storageKey=key(user.id,row.id);
++                store.put(kind,storageKey,{...store.get(kind,storageKey),readAt});
++                changed++;
++            }
++            return {changed,readAt};
++        }));
++    });
++    return recipients;
++}
+diff --git a/backend/dist/backend/src/web-knowledge.js b/backend/dist/backend/src/web-knowledge.js
+index 023e971a73a6d58a628a2001a4386772abc18ea6..c1a67a9613db07848baf4a3904297753d7fb5670 100644
+--- a/backend/dist/backend/src/web-knowledge.js
++++ b/backend/dist/backend/src/web-knowledge.js
+@@ -18,5 +18,6 @@ const blocked = new BlockList();
+ for (const [net, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4]])
+     blocked.addSubnet(net, prefix, 'ipv4');
+-export async function readPublicPage(url, domains) {
++export async function readPublicPage(url, domains, { signal, rawHtml = false } = {}) {
++    signal?.throwIfAborted();
+     ensure(safeDomain(url, domains), 400, 'WEB_URL_NOT_ALLOWED', '请使用已配置的 HTTPS 参考网站域名');
+     const u = new URL(url);
+@@ -24,7 +25,8 @@ export async function readPublicPage(url, domains) {
+     const addresses = await Promise.race([lookup(u.hostname, { all: true, family: 4 }), new Promise((_, reject) => { const timer = setTimeout(() => reject(new AppError(502, 'WEB_FETCH_FAILED', '网站解析超时')), 8000); timer.unref(); })]);
+     ensure(addresses.length > 0 && addresses.every(a => !blocked.check(a.address, 'ipv4')), 400, 'WEB_ADDRESS_BLOCKED', '网站地址不可访问');
++    signal?.throwIfAborted();
+     const address = addresses[0].address;
+     return await new Promise((resolve, reject) => {
+-        const req = request(u, { method: 'GET', headers: { 'Accept': 'text/html,text/plain', 'User-Agent': 'CourseReferenceReader/1.0' }, lookup: (_h, _o, cb) => cb(null, address, 4), timeout: 8000 }, res => {
++        const req = request(u, { method: 'GET', headers: { 'Accept': 'text/html,text/plain', 'User-Agent': 'CourseReferenceReader/1.0' }, lookup: (_h, options, cb) => options.all ? cb(null, [{ address, family: 4 }]) : cb(null, address, 4), timeout: 8000, signal }, res => {
+             if (res.statusCode !== 200) {
+                 res.resume();
+@@ -47,4 +49,5 @@ export async function readPublicPage(url, domains) {
+             res.on('end', () => { try {
+                 const raw = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
++                if (rawHtml) { resolve(raw); return; }
+                 const text = type.toLowerCase().startsWith('text/html') ? raw.replace(/<(script|style|noscript|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<!--([\s\S]*?)-->/g, ' ').replace(/<[^>]*>/g, ' ').replace(/&nbsp;|&#160;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/\s+/g, ' ').trim() : raw.trim();
+                 ensure(text.length > 0 && text.length <= 300000, 400, 'WEB_PARSE_FAILED', '网页为空或文本过长');
