@@ -1,3 +1,7 @@
+## 2026-12-15 课堂功能更新
+
+当前发布目录在读取时为 `20261120-message-inbox`，12 月 15 日的实际入口已更新为 `entry-hands-v2.js`。参见[课堂功能补丁和 SHA-256 清单](../ops/server-patches/20261215-classroom/README.md)。补丁依赖 11 月 19 日服务器基线。接续时先核对线上实际文件摘要，仓库根源码仍不能直接覆盖线上发布。
+
 ## 2026-11-19 正式域名接入阶段归档
 
 已整理用户交付报告并只读复核公网与当前服务器，详见 [阶段结项记录](../docs/closeout/2026-11-19-domain/结项报告.md)。站点 https://preclass-test.cn/、health、知识图谱均 200；HTML 缓存头为 `no-cache, must-revalidate`。当前版本 `20261119-class-admin-actions`，应用 `NODE_ENV=development`，两服务 active。
